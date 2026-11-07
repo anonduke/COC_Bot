@@ -1,0 +1,14 @@
+# COC bot - install on any machine that runs it (incl. the server):
+#   python -m pip install -r requirements.txt
+# Also needed:
+#   * Tesseract OCR at C:\Program Files\Tesseract-OCR\  (or set COC_TESSERACT)
+#   * LDPlayer 9 with Android resolution 1600x900 (any 16:9 works) and
+#     "ADB debugging" enabled (Settings > Other settings > ADB debugging: Open local connection)
+opencv-python
+numpy
+pytesseract
+pyautogui
+pygetwindow
+pywin32
+Pillow
+psutil

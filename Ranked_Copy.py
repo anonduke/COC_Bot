@@ -1,52 +1,57 @@
+"""
+Ranked_Copy.py - main Clash of Clans bot (home village + Builder Base) with
+the Tkinter control panel.
+
+Updated for the Oct-2026 CoC UI (Battle button bottom-left, Build button
+bottom-right, army review screen before every attack) and made independent
+of screen size: every coordinate below is in 1600x900 REFERENCE game pixels
+and all screen access goes through game.py (ADB by default, so it works the
+same on the server whatever its monitor, DPI scaling or window size).
+"""
 from datetime import datetime
 from random import randint
 import time
 import math
 import logging
-import pyautogui
-import pygetwindow as gw
-from typing import Dict
-import traceback
-import cv2
-import pytesseract
-import numpy as np
 import os
 import glob
 import threading
+import traceback
+from typing import Dict
 
-# Specify the path to the Tesseract executable (Windows-specific)
-pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+import cv2
+import numpy as np
 
-# Wall upgrade module (optional — bot still works if wall.py is missing)
+import game as g
+
+# Wall upgrade module (optional - bot still works if wall.py is missing)
 try:
     import wall as _wall
-    _wall.DEBUG = 0          # silence wall.py print output when called from here
+    _wall.DEBUG = 0          # silence wall.py console output when called from here
     WALL_UPGRADE_AVAILABLE = True
 except Exception:
     WALL_UPGRADE_AVAILABLE = False
-    logging.warning("wall.py not found — wall upgrade feature disabled")
+    logging.warning("wall.py not found - wall upgrade feature disabled")
 
-# Enhanced Logging Configuration
+LOG_FILE = os.path.join(g.BASE_DIR, 'coc_bot_detailed.log')
 logging.basicConfig(
-    filename='coc_bot_detailed.log',
+    filename=LOG_FILE,
     level=logging.DEBUG,
     format='%(asctime)s - %(levelname)s - %(funcName)s - %(message)s'
 )
-# Global variables
+
 timestamps: Dict[str, datetime] = {
     'start': None,
     'collectResources': None,
     '_lastInteraction': None
 }
-# Configuration dictionary
 CONFIG = {
     'goblin_attack': 0,
     'min_gold_to_attack': 0,
     'max_attack_attempts': 20,
-    'battle_wait_timeout': 30,
-    'gold_region': (60, 125, 125, 25),  # Relative to WINDOW_X, WINDOW_Y
+    'battle_wait_timeout': 45,
     'retry_attempts': 3,
-    'retry_delay': 2,
+    'retry_delay': 0.5,
     'ranked_mode': False,       # Toggle for ranked battle mode
     'wall_upgrade': False,      # Toggle wall upgrade between attack runs
     'wall_check_every': 5,      # Run wall upgrade check every N successful attacks
@@ -55,33 +60,49 @@ CONFIG = {
     'builder_base': False,      # Toggle Builder Base attack mode (different flow/troops)
     'builder_cart_check_every': 5,  # Check the Builder Base elixir cart every N successful attacks
     'ai_deploy': False,         # Toggle AI-aimed spell drops (heat-map + lead-ahead targeting)
+    'battle_seconds': 60,       # how long to let a normal attack run before ending it
+    'ranked_battle_seconds': 120,
+    'reconnect_wait_min': 10,   # someone else opened the village: wait this long, then reload
 }
 
-# Global variables
-WINDOW_X, WINDOW_Y = 0, 0
-gold_region_files = []
 attack_count = 0          # counts successful attacks for wall upgrade trigger
-walls_this_session = 0   # total walls upgraded in current bot session
-_last_heartbeat = 0.0    # epoch time of last bot activity (used by monitor)
-_monitor_stop_evt = None # threading.Event set when bot stops
-# **Troop & Spell Deployment Coordinates**
+walls_this_session = 0    # total walls upgraded in current bot session
+_last_heartbeat = 0.0     # epoch time of last bot activity (used by monitor)
+_monitor_stop_evt = None  # threading.Event set when bot stops
+_paused_until = 0.0       # epoch time; bot actions wait while another device uses the village
 
-goblins_positions = [
-    (509, 305),(242, 327),(263, 320),(283, 308),(308, 293),(328, 277),(346, 260),(362, 249),(385, 235),(407, 217),(416, 206),
-    (435, 192),(454, 177),(479, 160),(497, 143),(516, 129),(537, 110),(551, 98),(567, 86),(594, 67),(605, 58),(642, 48),(667, 46),(692, 51),(717, 57),(740, 62),(763, 74),(784, 90),(803, 105),(825, 126),(846, 144),(866, 152),
-    (880, 159),(901, 168),(912, 176),(934, 189),(945, 201),(965, 218),(988, 235),(998, 242),(1023, 263),(1050, 283),(1062, 290),(1092, 318),
-    (1108, 330),(1130, 358),(1131, 368),(1129, 401),(1120, 416),(1101, 433),(1084, 448),(1063, 473),(1050, 488),(1033, 501),(986, 521),
-    (979, 526),(971, 540),(956, 552),(938, 565),(927, 571),(908, 578),(508, 577),(483, 573),(452, 558),(430, 541),(410, 518),(390, 506),
-    (375, 497),(362, 489),(353, 484),(339, 470),(320, 462),(298, 445),(279, 422),(277, 410),(256, 395),(238, 374),(230, 337),(234, 328),(244, 320),(263, 311)
-]
-wallbreaker_position = [
-    (509, 305),(328, 277),(385, 235),(435, 192),(516, 129),(605, 58),(880, 159),(1101, 433),
-    (277, 410), (353, 484),  (277, 410), (1129, 401)]
-electro_dragon_positions = [
+
+# ---------------------------------------------------------------------------
+#  DEPLOY COORDINATES
+# ---------------------------------------------------------------------------
+# These were measured on the old 1280x720 layout (screen coords with the
+# window at ~(36,-4)). The battle camera is unchanged apart from the size, so
+# they convert to the 1600x900 reference frame with one fixed transform -
+# verified live: the goblin ring lands exactly on the red deploy border.
+def _legacy(x, y):
+    return int((x - 36) * 1.25), int((y + 4) * 1.25)
+
+
+def _legacy_list(points):
+    return [_legacy(x, y) for x, y in points]
+
+
+goblins_positions = _legacy_list([
+    (509, 305), (242, 327), (263, 320), (283, 308), (308, 293), (328, 277), (346, 260), (362, 249), (385, 235), (407, 217), (416, 206),
+    (435, 192), (454, 177), (479, 160), (497, 143), (516, 129), (537, 110), (551, 98), (567, 86), (594, 67), (605, 58), (642, 48), (667, 46), (692, 51), (717, 57), (740, 62), (763, 74), (784, 90), (803, 105), (825, 126), (846, 144), (866, 152),
+    (880, 159), (901, 168), (912, 176), (934, 189), (945, 201), (965, 218), (988, 235), (998, 242), (1023, 263), (1050, 283), (1062, 290), (1092, 318),
+    (1108, 330), (1130, 358), (1131, 368), (1129, 401), (1120, 416), (1101, 433), (1084, 448), (1063, 473), (1050, 488), (1033, 501), (986, 521),
+    (979, 526), (971, 540), (956, 552), (938, 565), (927, 571), (908, 578), (508, 577), (483, 573), (452, 558), (430, 541), (410, 518), (390, 506),
+    (375, 497), (362, 489), (353, 484), (339, 470), (320, 462), (298, 445), (279, 422), (277, 410), (256, 395), (238, 374), (230, 337), (234, 328), (244, 320), (263, 311)
+])
+wallbreaker_position = _legacy_list([
+    (509, 305), (328, 277), (385, 235), (435, 192), (516, 129), (605, 58), (880, 159), (1101, 433),
+    (277, 410), (353, 484), (277, 410), (1129, 401)])
+electro_dragon_positions = _legacy_list([
     (342, 260), (362, 245), (377, 234), (395, 223), (413, 210),
-    (431, 197), (454, 181), (395, 223),(377, 234)
-]
-new_troop_positions = [
+    (431, 197), (454, 181), (395, 223), (377, 234)
+])
+new_troop_positions = _legacy_list([
     (330, 268), (338, 262), (345, 256), (353, 250), (360, 244),
     (368, 238), (375, 232), (383, 226), (390, 220), (398, 214),
     (405, 208), (413, 202), (420, 196), (428, 190), (435, 184),
@@ -92,250 +113,399 @@ new_troop_positions = [
     (350, 251), (358, 245), (365, 239), (373, 233), (380, 227),
     (388, 221), (395, 215), (403, 209), (410, 203), (418, 197),
     (425, 191), (433, 185), (440, 179), (448, 173), (455, 167),
-]
-balloon_positions = [
-    (342, 260), (362, 245), (377, 234), (395, 223), (413, 210), 
+])
+balloon_positions = _legacy_list([
+    (342, 260), (362, 245), (377, 234), (395, 223), (413, 210),
     (431, 197), (454, 181), (377, 234), (395, 223), (413, 210),
     (395, 223), (342, 260), (362, 245), (377, 234), (395, 223)
+])
+warden_position = _legacy(395, 223)
+archer_queen_position = _legacy(207, 353)
+king_position = _legacy(347, 489)
+duke_position = _legacy(347, 489)
+prince_position = _legacy(395, 223)
+rc_position = _legacy(640, 62)
+cc_position = _legacy(207, 353)
+baby_dragon_position = _legacy(395, 223)
+b_hero_position = _legacy(395, 223)  # Builder Base hero deploy point
+
+rage_spell_positions = _legacy_list([(502, 297), (632, 207), (581, 407), (702, 314)])
+freeze_spell_positions = _legacy_list([(595, 409), (687, 341), (760, 273)])
+
+# Never tap these during a battle (End Battle, Boost Army/Heroes, Next, loot
+# panel, resource bars, troop bar). A deploy point inside one is skipped.
+NO_TAP_ZONES = [
+    (0, 0, 270, 250),        # opponent name + available loot
+    (1235, 0, 365, 205),     # our resource bars
+    (15, 630, 200, 75),      # End Battle
+    (215, 630, 265, 80),     # Boost Army
+    (490, 630, 265, 80),     # Boost Heroes
+    (1320, 575, 280, 130),   # Next
+    (0, 735, 1600, 165),     # troop bar
 ]
-warden_position = (395, 223)
-archer_queen_position = (207, 353)
-king_position = (347, 489)
-duke_position = (347, 489)
-prince_position = (395, 223)
-rc_position = (640, 62)
-cc_position = (207, 353)
-baby_dragon_position = (395, 223)
-b_hero_position = (395, 223)  # Builder Base hero deploy point
+
+# Troop bar (bottom strip) and the card templates used to find each unit.
+# ui/ images were captured on the new UI; older ones are kept as fallbacks.
+TROOP_BAR = (0, 735, 1600, 165)
+CARDS = {
+    'queen':      ["ui/hero_queen.png", "heros/archer_queen.PNG"],
+    'king':       ["heros/king.PNG"],
+    'duke':       ["ui/hero_duke.png", "heros/duke.PNG"],
+    'warden':     ["ui/hero_warden.png", "heros/warden.PNG"],
+    'prince':     ["ui/hero_minion_prince.png", "heros/prince.PNG"],
+    'rc':         ["heros/rc.PNG"],
+    'siege':      ["troops/troop_siegebarracks.png"],
+    'babydragon': ["ui/troop_babydragon.png", "troops/troop_babydragon.png"],
+    'electro':    ["troops/troops_electro.png", "troops/troop_edrag.png"],
+    'loon':       ["troops/troops_loon.png"],
+    'rage':       ["troops/rage_spell.PNG", "troops/troop_rage.png"],
+    'freeze':     ["troops/freez_spell.PNG", "troops/troop_freeze.png"],
+    'event':      ["troops/eventtroops.PNG"],
+    'newtroop':   ["troops/newtroop.PNG"],
+    'wallbreaker': ["troops/wall.PNG", "troops/troop_wallbreaker.png"],
+    'goblin':     ["troops/goblin.PNG", "troops/troop_goblin.png"],
+}
 
 
-rage_spell_positions = [
-    (502, 297), (632, 207),
-    (581, 407), (702, 314)
-]
-freeze_spell_positions = [
-    (595, 409), (687, 341), (760, 273)
-]
+def _in_no_tap_zone(x, y):
+    return any(zx <= x < zx + zw and zy <= y < zy + zh for zx, zy, zw, zh in NO_TAP_ZONES)
 
+
+def deploy_at(points, jitter=10, delay=0.1, count=None):
+    """Tap each deploy point (with jitter), skipping any that would land on
+    a battle button. `count` repeats/cycles the list to that many taps."""
+    seq = points if count is None else [points[i % len(points)] for i in range(count)]
+    for x, y in seq:
+        x2, y2 = x + randint(-jitter, jitter), y + randint(-jitter, jitter)
+        if _in_no_tap_zone(x2, y2):
+            continue
+        g.tap(x2, y2)
+        time.sleep(delay)
+
+
+# ---------------------------------------------------------------------------
+#  BASIC HELPERS (names kept from the old version)
+# ---------------------------------------------------------------------------
 def activate_game_window():
-    """Bring LDPlayer window to the foreground."""
-    global WINDOW_X, WINDOW_Y
-    logging.debug("Activating LDPlayer window")
-    try:
-        windows = gw.getWindowsWithTitle("LDPlayer")
-
-        # --- REMOVED reloadgame.png check ---
-        # pos = locate_image("misc/reloadgame.png")
-        # if pos:
-        #     pyautogui.click(pos)
-
-        if not windows:
-            logging.error("No LDPlayer window found")
-            return False
-
-        game_window = windows[0]
-        game_window.activate()
-        game_window.restore()
-        WINDOW_X, WINDOW_Y = game_window.left, game_window.top
-        logging.info(f"LDPlayer activated at ({WINDOW_X}, {WINDOW_Y})")
-
-        #time.sleep(1)
-        return True
-
-    except Exception as e:
-        logging.error(f"Failed to activate LDPlayer: {traceback.format_exc()}")
-        return False
+    """Check the game is reachable (ADB device or LDPlayer window)."""
+    ok = g.is_ready()
+    if not ok:
+        logging.error("Game not reachable (LDPlayer / ADB)")
+    return ok
 
 
-def locate_image(image_path, confidence=0.8, retries=CONFIG['retry_attempts']):
-    """Locate an image on screen with retries."""
-    logging.debug(f"Looking for '{image_path}' with confidence={confidence}")
-    for attempt in range(retries):
-        try:
-            pos = pyautogui.locateCenterOnScreen(image_path, confidence=confidence)
-            if pos:
-                logging.info(f"Found '{image_path}' at {pos} (Attempt {attempt + 1})")
-                return pos
+def locate_image(image_path, confidence=0.8, retries=CONFIG['retry_attempts'], region=None):
+    """Find an image (or list of variants) on the game screen with retries.
+    Returns reference (x, y) or None."""
+    for attempt in range(max(1, retries)):
+        pos = g.find(image_path, conf=confidence, region=region)
+        if pos:
+            logging.info(f"Found '{image_path}' at {pos} (attempt {attempt + 1})")
+            return pos
+        if attempt < retries - 1:
             time.sleep(CONFIG['retry_delay'])
-        except Exception as e:
-            logging.error(f"Error locating '{image_path}': {traceback.format_exc()}")
+    logging.debug(f"'{image_path}' not found")
     return None
 
-def zoomOutAndCenter():
-    """Zoom out and center base."""
-    logging.debug("Zooming out and centering base")
 
-    if not activate_game_window():
-        return False
+_bar_cards = None   # set of CARDS names present this attack (None = not scanned)
 
-    pyautogui.keyDown('ctrl')
-    time.sleep(0.1)
-    for _ in range(5):
-        pyautogui.scroll(-500)
-        time.sleep(0.2)
-    pyautogui.keyUp('ctrl')
-    time.sleep(0.1)
 
-    pyautogui.moveTo(WINDOW_X + 640, WINDOW_Y + 360)
-    pyautogui.click()
+def scan_troop_bar(confidence=0.75):
+    """Note which cards this army has, looking at both ends of the troop
+    bar once, so select_card() can skip missing units instantly instead of
+    spending ~5 s scrolling for each one."""
+    global _bar_cards
+    found = set()
+    img = g.screenshot()
+    for name, paths in CARDS.items():
+        if g.find(paths, conf=confidence, region=TROOP_BAR, img=img):
+            found.add(name)
+    g.swipe(1300, 815, 300, 815, 400)
+    time.sleep(0.6)
+    img = g.screenshot()
+    for name, paths in CARDS.items():
+        if name not in found and g.find(paths, conf=confidence, region=TROOP_BAR, img=img):
+            found.add(name)
+    g.swipe(300, 815, 1500, 815, 400)
     time.sleep(0.5)
+    _bar_cards = found
+    logging.info(f"Troop bar cards: {sorted(found)}")
+    return found
 
-    logging.info("Base centered")
-    return True
-def recognize_numbers_from_region(region):
-    """Capture a screenshot of the specified region and recognize numbers using pytesseract."""
-    try:
-        # Capture screenshot of the region
-        screenshot = pyautogui.screenshot(region=region)
-        
-        # Save with timestamp for debugging
-        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        filename = f"gold_region_{timestamp}.png"
-        screenshot.save(filename)
-        gold_region_files.append(filename)
-        logging.info(f"Gold region saved as {filename}")
-        
-        # Read the image with OpenCV
-        image = cv2.imread(filename)
-        gray_image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        
-        # Apply thresholding
-        _, threshold_img = cv2.threshold(gray_image, 150, 255, cv2.THRESH_BINARY)
-        
-        # OCR with pytesseract (digits only)
-        custom_config = r'--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789'
-        recognized_text = pytesseract.image_to_string(threshold_img, config=custom_config)
-        
-        # Clean and convert to integer
-        numbers = ''.join(filter(str.isdigit, recognized_text))
-        gold = int(numbers) if numbers else 0
-        
-        logging.debug(f"Recognized gold amount: {gold}")
-        
-        # Stop the program if gold is zero
-        if gold == 0:
-            logging.error("Gold amount is zero. next Openent.")
-            nextOpponent()
-        
-        return gold
-    except Exception as e:
-        logging.error(f"Error in recognize_numbers_from_region: {traceback.format_exc()}")
-        return 0
-    
-def isGoodOpponent():
-    """Check if opponent has enough gold using pytesseract OCR."""
-    logging.debug("Entering isGoodOpponent")
-    gold_region = (WINDOW_X + CONFIG['gold_region'][0], WINDOW_Y + CONFIG['gold_region'][1], 
-                   CONFIG['gold_region'][2], CONFIG['gold_region'][3])
-    
-    # Visualize gold region (commented out as per your code)
-    # draw_green_square(gold_region[0], gold_region[1], gold_region[2], gold_region[3], duration=1)
-    
-    # Fetch gold amount using OCR
-    gold = recognize_numbers_from_region(gold_region)
-    logging.info(f"Detected gold: {gold}")
-    
-    # Check if gold meets the minimum requirement
-    result = gold >= CONFIG['min_gold_to_attack']
-    logging.debug(f"Is good opponent? {result} (Gold: {gold} vs Min: {CONFIG['min_gold_to_attack']})")
-    return result
+
+def select_card(name_or_paths, confidence=0.75):
+    """Find a unit card on the troop bar and tap it. If it isn't visible the
+    bar is scrolled to the other end and searched again (long armies don't
+    fit on one screen). Returns the tapped position or None."""
+    if isinstance(name_or_paths, str) and _bar_cards is not None and name_or_paths not in _bar_cards:
+        return None   # not in this army (or hero upgrading) - skip without scrolling
+    paths = CARDS.get(name_or_paths, name_or_paths) if isinstance(name_or_paths, str) else name_or_paths
+    for attempt in range(3):
+        pos = g.find(paths, conf=confidence, region=TROOP_BAR)
+        if pos:
+            g.tap(*pos)
+            return pos
+        if attempt == 0:      # scroll bar to the right end
+            g.swipe(1300, 815, 300, 815, 400)
+        elif attempt == 1:    # and back to the left end
+            g.swipe(300, 815, 1500, 815, 400)
+            g.swipe(300, 815, 1500, 815, 400)
+        time.sleep(0.6)
+    logging.info(f"Card not on troop bar: {name_or_paths}")
+    return None
+
 
 def updateTimestamp(timer: str):
-    """Update timestamp."""
     if timer in timestamps:
         timestamps[timer] = datetime.now()
 
-def finishBattleAndGoHome():
-    """End battle and return to village."""
-    logging.debug("Entering finishBattleAndGoHome")
-    while True:
-        pos = locate_image("misc/end_battle.png")
-        if pos:
-            pyautogui.click(pos)
-            updateTimestamp('_lastInteraction')
-            logging.info("Battle ended, returning home")
-            time.sleep(4)
-            #trainTroops()
+
+def recognize_numbers_from_region(region=None):
+    """Opponent's available gold on the scouting screen (0 if unreadable)."""
+    gold = g.ocr_number(region or g.LOOT_GOLD_REGION)
+    logging.debug(f"Recognized gold amount: {gold}")
+    return gold
+
+
+def isGoodOpponent():
+    gold = 0
+    for _ in range(4):          # loot numbers appear a moment after the base loads
+        gold = recognize_numbers_from_region()
+        if gold:
+            break
+        time.sleep(0.7)
+    result = gold >= CONFIG['min_gold_to_attack']
+    logging.info(f"Opponent gold {gold:,} vs min {CONFIG['min_gold_to_attack']:,} -> {'ATTACK' if result else 'skip'}")
+    return result
+
+
+def isGoodOpponentAdvanced():
+    return isGoodOpponent()
+
+
+# ---------------------------------------------------------------------------
+#  HOME VILLAGE: START / NEXT / END
+# ---------------------------------------------------------------------------
+END_BUTTON_REGION = (0, 600, 260, 130)
+
+
+def _on_scouting_screen(img=None):
+    return g.find("ui/end_battle.png", conf=0.8, img=img, region=END_BUTTON_REGION) is not None
+
+
+def _end_button(img):
+    """Position of the red bottom-left button that ends the attack: it reads
+    'End Battle' while scouting and 'Surrender' once troops are down."""
+    pos = g.find(["ui/end_battle.png", "ui/surrender_button.png"], conf=0.8, img=img,
+                 region=END_BUTTON_REGION)
+    if pos:
+        return pos
+    for t, c, x, y in g.ocr_words(END_BUTTON_REGION, img=img, white=True, psm=11):
+        if "surrender" in t or "battle" in t:
+            return x, y
+    return None
+
+
+def _zoom_out_battlefield():
+    """The battle camera starts at whatever zoom the home village had, so a
+    zoomed-in village made every deploy point land inside the base (troops
+    refused, only spells went down). Zoom fully out before deploying -
+    the deploy coordinates are calibrated for the fully zoomed-out view."""
+    if g.zoom_out(steps=6):
+        time.sleep(0.8)
+        return True
+    logging.warning("Could not zoom out battlefield (LDPlayer window hidden/minimized?)")
+    return False
+
+
+def startAttacking():
+    """Battle -> Find a Match (regular or ranked) -> army review 'Attack!' ->
+    wait for the opponent's base."""
+    logging.debug("Starting attack process")
+    img = g.screenshot()
+    if g.handle_popups(img):           # rate-us / AFK / goblin popups over the village
+        time.sleep(1)
+        img = g.screenshot()
+    if not g.find("ui/battle_button.png", conf=0.75, img=img):
+        g.go_home()
+
+    # 1. Battle button (bottom-left)
+    g.tap_pos(g.find("ui/battle_button.png", conf=0.75) or g.BATTLE_BUTTON)
+    if not g.wait_for("ui/multiplayer_tab.png", timeout=10, conf=0.75):
+        logging.error("Battle menu did not open")
+        g.save_debug("no_battle_menu")
+        return False
+    time.sleep(0.5)
+
+    # 2. Find a Match - left card = regular battle, right card = ranked
+    matches = g.find_all("ui/find_match_text.png", conf=0.75, region=(60, 560, 880, 200))
+    want_ranked = CONFIG['ranked_mode']
+    target = None
+    for x, y, _ in matches:
+        if (x > 490) == want_ranked:
+            target = (x, y)
+    if not target:
+        target = (712, 650) if want_ranked else (272, 650)
+        logging.warning(f"Find a Match text not matched - using fixed {target}")
+    g.tap(*target)
+    logging.info(f"Tapped Find a Match ({'RANKED' if want_ranked else 'NORMAL'})")
+
+    # 3. Army review screen -> Attack!
+    pos = g.wait_for("ui/army_attack.png", timeout=15, conf=0.75)
+    if not pos:
+        logging.error("Army review 'Attack!' button not found")
+        g.save_debug("no_army_attack")
+        return False
+    time.sleep(0.4)
+    g.tap(*pos)
+    logging.info("Tapped Attack! on army review")
+
+    # 3b. Older ranked confirmation popup (only if the game still shows one)
+    if want_ranked:
+        time.sleep(1.5)
+        g.tap_pos(g.find(["misc/attack_confirm_ranked.png", "ui/okay_button.png"], conf=0.8))
+
+    # 4. Wait for the opponent's base (End Battle button visible)
+    logging.info("Waiting for battle screen...")
+    end = time.time() + CONFIG['battle_wait_timeout']
+    while time.time() < end:
+        img = g.screenshot()
+        if _on_scouting_screen(img):
+            logging.info("Battle screen detected")
+            time.sleep(0.8)
+            _zoom_out_battlefield()
+            return True
+        g.handle_popups(img)
+        time.sleep(1)
+    logging.error(f"Battle screen not found after {CONFIG['battle_wait_timeout']}s")
+    g.save_debug("no_battle_screen")
+    return False
+
+
+def nextOpponent() -> bool:
+    """Skip to the next opponent (costs gold) and wait for the new base."""
+    logging.debug("Entering nextOpponent")
+    pos = g.find("ui/next_button.png", conf=0.75, region=(1300, 560, 300, 160))
+    if not pos:
+        logging.error("Next button not found")
+        return False
+    g.tap(*pos)
+    updateTimestamp('_lastInteraction')
+    time.sleep(2)
+    for i in range(30):
+        img = g.screenshot()
+        if _on_scouting_screen(img) and g.find("ui/next_button.png", conf=0.75, img=img,
+                                                region=(1300, 560, 300, 160)):
+            logging.info("Next battle screen detected")
+            time.sleep(1.0)
+            _zoom_out_battlefield()
             return True
         time.sleep(1)
+    logging.error("Next battle screen not found after 30 seconds")
+    return False
 
-# ---------------------------------------------------------
-#  AI DEPLOY — heat-map + lead-ahead spell targeting (rage only)
-# ---------------------------------------------------------
-# Opt-in (CONFIG['ai_deploy']) replacement for the fixed rage spell
-# coordinate list. Fixed positions can't account for where the troop pack
-# actually ends up on a given base, so rage sometimes buffed empty ground
-# instead of the actual troops. This instead: screenshots the battlefield,
-# diffs two quick samples to find where the troop mass currently is AND
-# which way it's moving, then aims 3-7 tiles ahead of it along that
-# direction (accounting for the time this analysis itself takes) — and
-# never within AI_MIN_SPELL_SEPARATION_PX of a spell already dropped this
-# attack. Every entry point falls back to the existing fixed-position
-# behavior on any failure, so this can never break the normal attack flow —
-# worst case it behaves exactly as before.
-#
-# Freeze deliberately does NOT use this — see the note by
-# AI_MIN_SPELL_SEPARATION_PX below for why.
-AI_BATTLE_REGION = (257, 36, 1047 - 257, 583 - 36)  # same area as capture_battlefield()
-AI_TILE_PX = 22          # approx on-screen px per base tile at the standard battle zoom — tune if drops land short/long
-AI_LEAD_TILES_RAGE = (3, 7)     # rage: buff troops close to where they are now — live-verified working well
-# Freeze always uses the fixed freeze_spell_positions list, never AI Deploy —
-# without real defense detection, an AI-aimed freeze can only guess how far
-# ahead the nearest defense is, and a miss (landing outside the wall on
-# empty ground) wastes the whole spell. Rage doesn't have this problem since
-# it just needs to catch the troops themselves.
-AI_MIN_SPELL_SEPARATION_PX = 70  # never drop two spells closer than this to each other
-AI_CLICK_DELAY_ESTIMATE = 0.3    # rough extra seconds between "done analyzing" and the click landing
+
+def _find_return_home(img):
+    pos = g.find("ui/return_home.png", conf=0.75, img=img)
+    if pos:
+        return pos
+    # OCR fallback (first runs, before ui/return_home.png has been captured)
+    words = g.ocr_words((300, 600, 1000, 300), img=img, white=True, psm=11)
+    for i, (t, c, x, y) in enumerate(words):
+        if "return" in t:
+            nxt = words[i + 1] if i + 1 < len(words) else None
+            if nxt and "home" in nxt[0]:
+                return (x + nxt[2]) // 2, y
+            return x + 40, y
+    return None
+
+
+def finishBattleAndGoHome(timeout=240):
+    """End the current battle (End Battle -> Okay) if it's still running,
+    then tap Return Home on the results screen and wait for the village."""
+    logging.debug("Entering finishBattleAndGoHome")
+    end = time.time() + timeout
+    ended_tap = 0.0
+    while time.time() < end:
+        img = g.screenshot()
+        pos = _find_return_home(img)
+        if pos:
+            g.tap(*pos)
+            updateTimestamp('_lastInteraction')
+            logging.info("Battle over - returning home")
+            if g.wait_for("ui/battle_button.png", timeout=20, conf=0.75):
+                time.sleep(1)
+                return True
+            continue
+        okay = g.find(["ui/okay_button.png", "misc/end_ok.PNG"], conf=0.8, img=img)
+        if okay:
+            g.tap(*okay)
+            time.sleep(2)
+            continue
+        end_btn = _end_button(img)
+        if end_btn and time.time() - ended_tap > 6:
+            g.tap(*end_btn)
+            ended_tap = time.time()
+            time.sleep(1.5)
+            continue
+        if g.find("ui/battle_button.png", conf=0.8, img=img):
+            logging.info("Already home")
+            return True
+        g.handle_popups(img)
+        time.sleep(1)
+    logging.error("finishBattleAndGoHome timed out")
+    g.save_debug("finish_battle_timeout")
+    g.go_home()
+    return False
+
+
+# ---------------------------------------------------------------------------
+#  AI DEPLOY - heat-map + lead-ahead spell targeting (rage only)
+# ---------------------------------------------------------------------------
+# Opt-in (CONFIG['ai_deploy']) replacement for the fixed rage spell list.
+# Screenshots the battlefield, diffs two samples to find where the troop mass
+# is and which way it's moving, then aims 3-7 tiles ahead of it - never within
+# AI_MIN_SPELL_SEPARATION_PX of a spell already dropped this attack. Any
+# failure falls back to the fixed positions. Freeze never uses this (a missed
+# freeze on empty ground wastes the spell).
+AI_BATTLE_REGION = (276, 50, 987, 684)   # x, y, w, h  (reference px)
+AI_TILE_PX = 27                          # on-screen px per tile at battle zoom
+AI_LEAD_TILES_RAGE = (3, 7)
+AI_MIN_SPELL_SEPARATION_PX = 87
+AI_CLICK_DELAY_ESTIMATE = 0.3
+
 
 def _ai_capture_gray():
-    """Screenshot the battlefield region as grayscale, for frame differencing.
-    Returns None on failure so callers can fall back cleanly."""
     try:
-        if not activate_game_window():
-            return None
-        region = (WINDOW_X + AI_BATTLE_REGION[0], WINDOW_Y + AI_BATTLE_REGION[1],
-                  AI_BATTLE_REGION[2], AI_BATTLE_REGION[3])
-        img = pyautogui.screenshot(region=region)
-        gray = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2GRAY)
-        return gray
+        return cv2.cvtColor(g.crop(g.screenshot(), AI_BATTLE_REGION), cv2.COLOR_BGR2GRAY)
     except Exception:
         logging.error(f"AI Deploy: capture failed: {traceback.format_exc()}")
         return None
 
+
 def _ai_troop_mass_centroid(before_gray, after_gray):
-    """Frame-difference two battlefield captures to isolate what changed
-    (i.e. troops that weren't there in `before` — buildings/terrain are
-    static so they cancel out). Returns (cx, cy) in region-local pixels, or
-    None if too little changed to trust there's a real troop cluster there."""
     try:
         diff = cv2.absdiff(before_gray, after_gray)
         _, mask = cv2.threshold(diff, 30, 255, cv2.THRESH_BINARY)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         ys, xs = np.nonzero(mask)
-        if len(xs) < 40:
+        if len(xs) < 60:
             return None
         return float(np.mean(xs)), float(np.mean(ys))
     except Exception:
         logging.error(f"AI Deploy: centroid calc failed: {traceback.format_exc()}")
         return None
 
+
 def ai_compute_spell_drop(prior_points, lead_tiles=AI_LEAD_TILES_RAGE):
-    """Core AI Deploy targeting. Takes two quick battlefield samples to find
-    the troop mass's current position and velocity, extrapolates forward to
-    where it'll be by the time a spell actually lands (tile-lead distance +
-    velocity * remaining processing/click time), and nudges the result away
-    from any previously-used drop point this attack. `lead_tiles` controls
-    how far ahead to aim — small for rage (buff the troops where they are),
-    large for freeze (freeze is wasted on troops; it needs to reach a
-    defense further ahead). Returns an absolute (screen_x, screen_y) click
-    target, or None if it couldn't confidently find troops (caller should
-    fall back to a fixed position)."""
+    """Returns a reference (x, y) drop target, or None (caller falls back)."""
     t_start = time.time()
     before = _ai_capture_gray()
     if before is None:
         return None
-
-    time.sleep(0.5)
+    time.sleep(0.3)
+    t1 = time.time()
     after1 = _ai_capture_gray()
     if after1 is None:
         return None
@@ -343,9 +513,9 @@ def ai_compute_spell_drop(prior_points, lead_tiles=AI_LEAD_TILES_RAGE):
     if not pos1:
         logging.info("AI Deploy: no troop mass detected yet")
         return None
-
-    time.sleep(0.5)
+    time.sleep(0.3)
     after2 = _ai_capture_gray()
+    t2 = time.time()
     if after2 is None:
         return None
     pos2 = _ai_troop_mass_centroid(after1, after2)
@@ -355,10 +525,9 @@ def ai_compute_spell_drop(prior_points, lead_tiles=AI_LEAD_TILES_RAGE):
         cx2, cy2 = pos2
         dx, dy = cx2 - cx1, cy2 - cy1
         dist = math.hypot(dx, dy)
-        elapsed = max(0.1, time.time() - t_start - 0.5)  # time over which that velocity was measured
+        elapsed = max(0.1, t2 - t1)
         if dist > 1:
-            dir_x, dir_y = dx / dist, dy / dist
-            speed = dist / elapsed  # px/sec
+            dir_x, dir_y, speed = dx / dist, dy / dist, dist / elapsed
         else:
             dir_x, dir_y, speed = 0.0, 0.0, 0.0
         base_x, base_y = cx2, cy2
@@ -367,478 +536,297 @@ def ai_compute_spell_drop(prior_points, lead_tiles=AI_LEAD_TILES_RAGE):
         base_x, base_y = cx1, cy1
 
     if dir_x == 0 and dir_y == 0:
-        # No measurable movement between samples (troops just landed, or
-        # camera settled) — head toward the middle of the battlefield
-        # instead of leaving the spell sitting right on top of the troops.
-        # The base's higher-value stuff is typically more central than
-        # wherever troops are dropped in from.
-        region_cx, region_cy = AI_BATTLE_REGION[2] / 2, AI_BATTLE_REGION[3] / 2
-        ddx, ddy = region_cx - base_x, region_cy - base_y
+        rcx, rcy = AI_BATTLE_REGION[2] / 2, AI_BATTLE_REGION[3] / 2
+        ddx, ddy = rcx - base_x, rcy - base_y
         ddist = math.hypot(ddx, ddy)
         if ddist > 1:
             dir_x, dir_y = ddx / ddist, ddy / ddist
 
     tiles_ahead = randint(*lead_tiles)
-    lead_px = tiles_ahead * AI_TILE_PX
-    # Compensate for the time still left between "now" and the click actually
-    # registering — otherwise a fast-moving pack outruns a lead computed only
-    # from the analysis window.
-    extra_px = speed * AI_CLICK_DELAY_ESTIMATE
-
-    target_x = base_x + dir_x * (lead_px + extra_px)
-    target_y = base_y + dir_y * (lead_px + extra_px)
-
-    # Stay inside the captured region — bounds re-applied after every push
-    # below too, since a click outside the game window entirely (e.g. a
-    # negative screen coordinate) is not just "a bad drop", it's a click on
-    # whatever's behind/above the game, which must never happen.
-    region_left = WINDOW_X + AI_BATTLE_REGION[0] + 15
-    region_right = WINDOW_X + AI_BATTLE_REGION[0] + AI_BATTLE_REGION[2] - 15
-    region_top = WINDOW_Y + AI_BATTLE_REGION[1] + 15
-    region_bottom = WINDOW_Y + AI_BATTLE_REGION[1] + AI_BATTLE_REGION[3] - 15
+    lead = tiles_ahead * AI_TILE_PX + speed * (AI_CLICK_DELAY_ESTIMATE + (time.time() - t2))
+    rx, ry, rw, rh = AI_BATTLE_REGION
 
     def _clamp(sx, sy):
-        return (max(region_left, min(region_right, sx)),
-                max(region_top, min(region_bottom, sy)))
+        return (max(rx + 15, min(rx + rw - 15, sx)), max(ry + 15, min(ry + rh - 15, sy)))
 
-    screen_x = WINDOW_X + AI_BATTLE_REGION[0] + int(target_x)
-    screen_y = WINDOW_Y + AI_BATTLE_REGION[1] + int(target_y)
-    screen_x, screen_y = _clamp(screen_x, screen_y)
-
-    # Never stack a new spell on top of one already dropped this attack —
-    # push it further along the direction of travel until it clears, capped
-    # so this can't loop forever. Re-clamped every iteration: live-verified
-    # that without this, the push could walk the point past the window edge
-    # (e.g. a negative screen Y) and the resulting click lands outside the
-    # game entirely instead of just being a suboptimal spot.
+    sx, sy = _clamp(int(rx + base_x + dir_x * lead), int(ry + base_y + dir_y * lead))
     for _ in range(4):
-        too_close = next(
-            ((px, py) for px, py in prior_points
-             if math.hypot(screen_x - px, screen_y - py) < AI_MIN_SPELL_SEPARATION_PX),
-            None
-        )
-        if not too_close:
+        if not any(math.hypot(sx - px, sy - py) < AI_MIN_SPELL_SEPARATION_PX for px, py in prior_points):
             break
         if dir_x == 0 and dir_y == 0:
-            dir_x, dir_y = 1.0, 0.0  # no known direction — just push sideways
-        screen_x += int(dir_x * AI_MIN_SPELL_SEPARATION_PX)
-        screen_y += int(dir_y * AI_MIN_SPELL_SEPARATION_PX)
-        screen_x, screen_y = _clamp(screen_x, screen_y)
+            dir_x, dir_y = 1.0, 0.0
+        sx, sy = _clamp(sx + int(dir_x * AI_MIN_SPELL_SEPARATION_PX), sy + int(dir_y * AI_MIN_SPELL_SEPARATION_PX))
+    if _in_no_tap_zone(sx, sy):
+        return None
+    logging.info(f"AI Deploy: mass ~({int(base_x)},{int(base_y)}) dir=({dir_x:.2f},{dir_y:.2f}) "
+                 f"speed={speed:.0f}px/s {tiles_ahead} tiles ahead -> ({sx},{sy}) [{time.time() - t_start:.1f}s]")
+    return sx, sy
 
-    logging.info(f"AI Deploy: troop mass ~({int(base_x)},{int(base_y)}) region-local, "
-                f"dir=({dir_x:.2f},{dir_y:.2f}) speed={speed:.0f}px/s, "
-                f"{tiles_ahead} tiles ahead -> click ({screen_x},{screen_y})")
-    return screen_x, screen_y
 
 def _deploy_spell_batch(fixed_positions, ai_prior_points, jitter=5, delay=0.2, lead_tiles=AI_LEAD_TILES_RAGE):
-    """Deploy len(fixed_positions) spells (icon must already be selected by
-    the caller). Uses AI Deploy targeting per-drop when CONFIG['ai_deploy']
-    is on, falling back to the given fixed position (with the usual jitter)
-    for any individual drop the AI can't confidently place — so a bad read
-    never skips a spell outright. Currently only used for rage — freeze
-    always uses its own plain fixed-position loop, never this."""
+    """Drop one spell per fixed position (spell card already selected).
+    AI Deploy aims each drop when enabled; anything it can't place falls
+    back to the fixed position."""
     for fx, fy in fixed_positions:
         pt = None
         if CONFIG['ai_deploy']:
             try:
                 pt = ai_compute_spell_drop(ai_prior_points, lead_tiles=lead_tiles)
             except Exception:
-                logging.error(f"AI Deploy: drop computation failed, falling back: {traceback.format_exc()}")
-                pt = None
+                logging.error(f"AI Deploy failed, falling back: {traceback.format_exc()}")
             if not pt:
                 logging.info("AI Deploy: falling back to fixed position for this spell")
         if not pt:
             pt = (fx + randint(-jitter, jitter), fy + randint(-jitter, jitter))
-        pyautogui.click(pt[0], pt[1])
+        g.tap(*pt)
         ai_prior_points.append(pt)
         time.sleep(delay)
 
+
+# ---------------------------------------------------------------------------
+#  HOME VILLAGE DEPLOY
+# ---------------------------------------------------------------------------
+def _deploy_hero(card, position, ability_after=None):
+    """Select a hero card, drop it at `position`. Returns the card position
+    (so its ability can be triggered later by tapping the card again)."""
+    pos = select_card(card)
+    if not pos:
+        return None
+    time.sleep(0.3)
+    g.tap(position[0], position[1], jitter=5)
+    if ability_after is not None:
+        time.sleep(ability_after)
+        g.tap(*pos)
+    return pos
+
+
+def _hero_ability(card):
+    """Tap a deployed hero's card again to fire its ability."""
+    pos = g.find(CARDS[card], conf=0.7, region=TROOP_BAR)
+    if pos:
+        g.tap(*pos)
+        return True
+    return False
+
+
 def deployTroops():
     """Deploy troops with strategic positioning and slight randomness."""
+    global _bar_cards
     logging.debug("Deploying troops")
+    _bar_cards = None
+    try:
+        scan_troop_bar()
+    except Exception:
+        logging.warning(f"Troop bar scan failed - searching per card: {traceback.format_exc()}")
+        _bar_cards = None
     if CONFIG['goblin_attack']:
-        pyautogui.click(locate_image("troops/wall.png"))
+        if select_card('wallbreaker'):
+            time.sleep(0.4)
+            deploy_at(wallbreaker_position, jitter=10, delay=0.1)
         time.sleep(0.5)
-        for x, y in wallbreaker_position:
-            pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-            time.sleep(0.1)
-        time.sleep(0.5)
-        archer_queen_pos = locate_image("heros/archer_queen.PNG")
-        if archer_queen_pos:
-            pyautogui.click(archer_queen_pos)
-            time.sleep(0.5)
-            pyautogui.click(archer_queen_position[0] + randint(-5, 5), archer_queen_position[1] + randint(-5, 5))
-            pyautogui.click(archer_queen_pos)
-            # Deploy king
-        king_pos = locate_image("heros/king.PNG")
-        if king_pos:
-            pyautogui.click(king_pos)
-            time.sleep(0.5)
-            pyautogui.click(king_position[0] + randint(-5, 5), king_position[1] + randint(-5, 5))
-            # Deploy CC
-            time.sleep(4)
-            pyautogui.click(king_pos)
-            # Deploy duke
-        duke_pos = locate_image("heros/duke.PNG")
-        if duke_pos:
-            pyautogui.click(duke_pos)
-            time.sleep(0.5)
-            pyautogui.click(duke_position[0] + randint(-5, 5), duke_position[1] + randint(-5, 5))
-            time.sleep(4)
-            pyautogui.click(duke_pos)
-        cc_pos = locate_image("troops/troop_siegebarracks.PNG")
-        if cc_pos:
-            pyautogui.click(cc_pos)
-            time.sleep(0.5)
-            pyautogui.click(cc_position[0] + randint(-5, 5), cc_position[1] + randint(-5, 5))
-            pyautogui.click(king_pos)
-        pyautogui.click(locate_image("troops/goblin.png"))
-        time.sleep(0.5)
-        for x, y in goblins_positions:
-            pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-            time.sleep(0.2)
+        _deploy_hero('queen', archer_queen_position, ability_after=0.3)
+        _deploy_hero('king', king_position, ability_after=4)
+        _deploy_hero('duke', duke_position, ability_after=4)
+        if select_card('siege'):
+            time.sleep(0.4)
+            g.tap(cc_position[0], cc_position[1], jitter=5)
+        if select_card('goblin'):
+            time.sleep(0.4)
+            deploy_at(goblins_positions, jitter=10, delay=0.15)
         time.sleep(10)
-        pyautogui.click(locate_image("misc/surrender.png"))
-        pyautogui.click(locate_image("misc/surrender_ok.png"))
+        finishBattleAndGoHome()
+        logging.info("Goblin attack complete")
+        return True
+
+    _deploy_hero('queen', archer_queen_position, ability_after=0.3)
+    _deploy_hero('king', king_position)
+    time.sleep(2)
+    _deploy_hero('duke', duke_position)
+    time.sleep(2)
+    if select_card('siege'):
+        time.sleep(0.4)
+        g.tap(cc_position[0], cc_position[1], jitter=5)
+
+    # Event troop (at the Electro Dragon spot, before the dragons)
+    if CONFIG['event_troops'] and select_card('event'):
+        time.sleep(0.4)
+        deploy_at(electro_dragon_positions, jitter=10, delay=0.1, count=max(1, CONFIG['event_troop_count']))
+
+    # Electro Dragons
+    if select_card('electro'):
+        time.sleep(0.4)
+        deploy_at(electro_dragon_positions, jitter=10, delay=0.1)
     else:
-            # Deploy **Archer Queen**
-        archer_queen_pos = locate_image("heros/archer_queen.PNG")
-        if archer_queen_pos:
-            pyautogui.click(archer_queen_pos)
-            time.sleep(0.5)
-            pyautogui.click(archer_queen_position[0] + randint(-5, 5), archer_queen_position[1] + randint(-5, 5))
-            pyautogui.click(archer_queen_pos)
-            # Deploy king
-        king_pos = locate_image("heros/king.PNG")
-        if king_pos:
-            pyautogui.click(king_pos)
-            time.sleep(0.5)
-            pyautogui.click(king_position[0] + randint(-5, 5), king_position[1] + randint(-5, 5))
-            # Deploy CC
-            time.sleep(4)
-            # Deploy duke
-        duke_pos = locate_image("heros/duke.PNG")
-        if duke_pos:
-            pyautogui.click(duke_pos)
-            time.sleep(0.5)
-            pyautogui.click(duke_position[0] + randint(-5, 5), duke_position[1] + randint(-5, 5))
-            time.sleep(4)
-        cc_pos = locate_image("troops/troop_siegebarracks.PNG")
-        if cc_pos:
-            pyautogui.click(cc_pos)
-            time.sleep(0.5)
-            pyautogui.click(cc_position[0] + randint(-5, 5), cc_position[1] + randint(-5, 5))
+        logging.warning("Electro Dragon card not found - skipped")
 
-        # Deploy **Event Troop** (deployed at the Electro Dragon spot, before Electro Dragons)
-        if CONFIG['event_troops']:
-            event_troop_pos = locate_image("troops/eventtroops.png")
-            if event_troop_pos:
-                pyautogui.click(event_troop_pos)
-                time.sleep(0.5)
-                count = max(1, CONFIG['event_troop_count'])
-                for i in range(count):
-                    x, y = electro_dragon_positions[i % len(electro_dragon_positions)]
-                    pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-                    time.sleep(0.1)
+    # Balloons
+    if select_card('loon'):
+        time.sleep(0.2)
+        deploy_at(balloon_positions, jitter=10, delay=0.1)
+    else:
+        logging.warning("Balloon card not found - skipped")
 
-        # Deploy **Electro Dragons**
-        pyautogui.click(locate_image("troops/troops_electro.png"))
-        time.sleep(0.5)
-        for x, y in electro_dragon_positions:
-            pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-            time.sleep(0.1)
-
-        # Deploy **Balloons**
-        pyautogui.click(locate_image("troops/troops_loon.png"))
-        time.sleep(0.1)
-        for x, y in balloon_positions:
-            pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-            time.sleep(0.1)
-
-        # Deploy **Warden**
-        warden_pos = locate_image("heros/warden.PNG")
-        if warden_pos:
-            pyautogui.click(warden_pos)
-            time.sleep(0.1)
-            pyautogui.click(warden_position[0] + randint(-5, 5), warden_position[1] + randint(-5, 5))
-        # Deploy Prince
-        prince_pos = locate_image("heros/prince.PNG")
-        if prince_pos:
-            pyautogui.click(prince_pos)
-            time.sleep(0.1)
-            pyautogui.click(prince_position[0] + randint(-5, 5), prince_position[1] + randint(-5, 5))   
-        # Wait **3 seconds**, then enable **Warden Ability**
-        time.sleep(3)
-        pyautogui.click(warden_pos)
-        if prince_pos:
-            time.sleep(1)
-            pyautogui.click(prince_pos)
-        rc_pos = locate_image("heros/rc.PNG")
-        if rc_pos:
-            pyautogui.click(rc_pos)
-            time.sleep(0.1)
-            pyautogui.click(rc_position[0] + randint(-5, 5), rc_position[1] + randint(-5, 5))
-            pyautogui.click(rc_pos)
-        baby_dragon_pos = locate_image("troops/troop_babydragon.PNG")
-        if baby_dragon_pos:
-            pyautogui.click(baby_dragon_pos)
-            time.sleep(0.1)
-            pyautogui.click(baby_dragon_position[0] + randint(-5, 5), baby_dragon_position[1] + randint(-5, 5))
-        # Wait **3 seconds**, then deploy **first 2 Rage Spells**
-        time.sleep(3)
-        # Tracks every AI-Deploy spell drop point this attack (screen coords)
-        # so a later rage cast never stacks on an earlier one. Freeze doesn't
-        # use AI Deploy (see note above), so it doesn't touch this list.
-        ai_spell_drop_points = []
-        pyautogui.click(locate_image("troops/rage_spell.PNG"))
-        time.sleep(0.5)
-        _deploy_spell_batch(rage_spell_positions[:2], ai_spell_drop_points)
-
-        # Wait **4 seconds**, then deploy **next 2 Rage Spells**
-        time.sleep(9)
-        _deploy_spell_batch(rage_spell_positions[2:], ai_spell_drop_points)
-
-        # Deploy **Freeze Spells** together — always the fixed positions,
-        # never AI Deploy. Without real defense detection, an AI-aimed
-        # freeze can only guess how far ahead the nearest defense is, and a
-        # miss (freeze landing outside the wall on empty ground) wastes the
-        # whole spell — worse than the original coordinates, which are at
-        # least known-reasonable spots. Rage doesn't have this problem since
-        # it just needs to catch the troops themselves, which AI Deploy
-        # reliably found in testing.
+    warden = _deploy_hero('warden', warden_position)
+    prince = _deploy_hero('prince', prince_position)
+    time.sleep(3)
+    if warden:
+        _hero_ability('warden')
+    if prince:
         time.sleep(1)
-        pyautogui.click(locate_image("troops/freez_spell.PNG"))
-        time.sleep(0.5)
-        for x, y in freeze_spell_positions:
-            pyautogui.click(x + randint(-5, 5), y + randint(-5, 5))
-            time.sleep(0.2)
+        _hero_ability('prince')
+    _deploy_hero('rc', rc_position, ability_after=0.2)
+    if select_card('babydragon'):
+        time.sleep(0.2)
+        g.tap(baby_dragon_position[0], baby_dragon_position[1], jitter=5)
 
-        # Deploy **New Troop** (after all troops, spells, and heroes)
-        new_troop_pos = locate_image("troops/newtroop.png")
-        if new_troop_pos:
-            pyautogui.click(new_troop_pos)
-            time.sleep(0.5)
-            for x, y in new_troop_positions:
-                pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-                time.sleep(0.1)
+    # Rage: 2 now, 2 more 9 s later (AI-aimed when AI Deploy is on)
+    time.sleep(3)
+    ai_spell_drop_points = []
+    if select_card('rage'):
+        time.sleep(0.4)
+        _deploy_spell_batch(rage_spell_positions[:2], ai_spell_drop_points)
+        time.sleep(9)
+        if select_card('rage'):
+            time.sleep(0.3)
+            _deploy_spell_batch(rage_spell_positions[2:], ai_spell_drop_points)
+    else:
+        logging.warning("Rage spell card not found - skipped")
 
+    # Freeze: always the fixed positions (never AI Deploy)
+    time.sleep(1)
+    if select_card('freeze'):
+        time.sleep(0.4)
+        deploy_at(freeze_spell_positions, jitter=5, delay=0.2)
+    else:
+        logging.warning("Freeze spell card not found - skipped")
+
+    # New troop (after everything else)
+    if select_card('newtroop'):
+        time.sleep(0.4)
+        deploy_at(new_troop_positions, jitter=10, delay=0.1)
 
     logging.info("Troop and spell deployment complete")
     return True
 
+
+def zoomOutAndCenter():
+    """Zoom the village out (needs the LDPlayer window visible)."""
+    return g.zoom_out()
+
+
+# ---------------------------------------------------------------------------
+#  BUILDER BASE  (ported to the reference frame; old 1280x720 templates are
+#  scaled automatically - recapture into ui/ if any stop matching)
+# ---------------------------------------------------------------------------
 def zoomOutBuilderBase():
-    """Zoom out on the builder base battlefield so the whole base is visible.
-    The fixed deploy-position coordinates (electro_dragon_positions,
-    balloon_positions, b_hero_position) were captured against a zoomed-out
-    view — without this, taps land on the wrong world location and troops
-    silently fail to deploy even though the deploy button itself was found."""
-    logging.debug("Zooming out builder base battlefield")
-    try:
-        if not activate_game_window():
-            return False
-        pyautogui.keyDown('ctrl')
-        time.sleep(0.1)
-        for _ in range(5):
-            pyautogui.scroll(-500)
-            time.sleep(0.2)
-        pyautogui.keyUp('ctrl')
-        time.sleep(0.3)
-        logging.info("Builder base battlefield zoomed out")
-        return True
-    except Exception:
-        logging.error(f"Failed to zoom out builder base battlefield: {traceback.format_exc()}")
-        try:
-            pyautogui.keyUp('ctrl')
-        except Exception:
-            pass
-        return False
+    """Zoom out the Builder Base battlefield so the fixed deploy positions
+    land on the base. Needs the LDPlayer window visible (Ctrl+wheel)."""
+    ok = g.zoom_out()
+    time.sleep(0.3)
+    return ok
+
+
+def _locate_any_image(image_paths, confidence=0.8, retries=1):
+    return locate_image(list(image_paths), confidence=confidence, retries=retries)
+
+
+def _locate_builder_button(image_path, label, confidences=(0.8, 0.7, 0.6), retries=2):
+    paths = [image_path] if isinstance(image_path, str) else list(image_path)
+    for confidence in confidences:
+        pos = locate_image(paths, confidence=confidence, retries=retries)
+        if pos:
+            logging.info(f"{label} found at {pos} (confidence={confidence})")
+            return pos
+    logging.error(f"{label} NOT found (tried {paths})")
+    return None
+
+
+def _locate_all_builder_buttons(image_path, confidence=0.75, max_results=3, min_distance=30):
+    return [(x, y) for x, y, _ in g.find_all(image_path, conf=confidence, min_dist=min_distance,
+                                              limit=max_results)]
+
 
 def startAttackingBuilder():
-    """Start a Builder Base attack: b_attack -> b_find -> wait for b_battle -> zoom out."""
     logging.debug("Starting builder base attack process")
     try:
         attack_btn = locate_image("misc/b_attack.PNG")
         if not attack_btn:
             logging.error("Builder attack button not found")
+            g.save_debug("bb_no_attack_button")
             return False
-        pyautogui.click(attack_btn)
-        logging.info("Clicked builder attack button")
+        g.tap(*attack_btn)
         time.sleep(2)
-
         find_btn = locate_image("misc/b_find.PNG")
         if not find_btn:
             logging.error("Builder find opponent button not found")
+            g.save_debug("bb_no_find_button")
             return False
-        pyautogui.click(find_btn)
-        logging.info("Clicked builder find opponent button")
+        g.tap(*find_btn)
         time.sleep(2)
-
-        logging.info("Waiting for builder battle screen...")
-        for i in range(CONFIG['battle_wait_timeout']):
+        for _ in range(CONFIG['battle_wait_timeout']):
             if _locate_any_image(["misc/b_battle.PNG", "misc/b_battle_1.PNG"]):
-                logging.info("Builder battle screen detected")
-                # Zoom out immediately so the whole village is visible before
-                # any troop is deployed — deploy coordinates depend on this.
                 zoomOutBuilderBase()
                 time.sleep(0.5)
                 return True
             time.sleep(1)
-
-        logging.error(f"Builder battle screen not found after {CONFIG['battle_wait_timeout']} seconds")
+        logging.error("Builder battle screen not found")
         return False
     except Exception:
         logging.error(f"Unexpected error in startAttackingBuilder: {traceback.format_exc()}")
         return False
 
-def _b_hero_heal_loop(hero_pos, stop_event):
-    """Background: re-click the builder base hero's icon every 17s to trigger
-    his self-heal ability, until stop_event is set (battle over/redeploying)."""
+
+def _b_hero_heal_loop(stop_event):
+    """Re-tap the Builder Base hero card every 17s (self-heal ability)."""
     while not stop_event.wait(17):
         try:
-            pyautogui.click(hero_pos)
-            logging.debug("Builder hero heal ability triggered")
-        except Exception:
-            logging.warning(f"Failed to trigger hero heal ability: {traceback.format_exc()}")
-
-def _locate_builder_button(image_path, label, confidences=(0.8, 0.7, 0.6), retries=2):
-    """Search for a builder-base UI button, sweeping through looser confidence
-    levels before giving up. image_path may be a single path or a list of
-    variant paths (e.g. b_hero.PNG OR b_hero_1.PNG) — the first one found at
-    any confidence wins. Logs clearly on both success and total failure so
-    deploy problems show up in the log instead of failing silently."""
-    paths = [image_path] if isinstance(image_path, str) else list(image_path)
-    for confidence in confidences:
-        for path in paths:
-            pos = locate_image(path, confidence=confidence, retries=retries)
+            pos = g.find(["heros/b_hero.PNG", "heros/b_hero_1.PNG"], conf=0.7)
             if pos:
-                logging.info(f"{label} found via '{path}' at {pos} (confidence={confidence})")
-                return pos
-    logging.error(f"{label} NOT found (tried {paths}) after trying confidences {confidences}")
-    return None
+                g.tap(*pos)
+        except Exception:
+            logging.warning(f"Hero heal tap failed: {traceback.format_exc()}")
 
-def _locate_any_image(image_paths, confidence=0.8, retries=1):
-    """Try each image path in turn, returning the first on-screen match.
-    Used where the game shows one of a few visually different variants of the
-    same screen/button (e.g. b_battle.PNG OR b_battle_1.PNG)."""
-    for path in image_paths:
-        pos = locate_image(path, confidence=confidence, retries=retries)
-        if pos:
-            return pos
-    return None
-
-def _locate_all_builder_buttons(image_path, confidence=0.75, max_results=3, min_distance=30):
-    """Return up to max_results distinct on-screen matches for image_path (as
-    center points), merging near-duplicate detections within min_distance
-    pixels of each other. Used where multiple identical buttons can be on
-    screen at once (e.g. one ability button per deployed witch)."""
-    try:
-        boxes = list(pyautogui.locateAllOnScreen(image_path, confidence=confidence))
-    except Exception:
-        logging.error(f"Error locating all instances of '{image_path}': {traceback.format_exc()}")
-        return []
-
-    centers = []
-    for box in boxes:
-        cx = box.left + box.width // 2
-        cy = box.top + box.height // 2
-        if all(abs(cx - ex) > min_distance or abs(cy - ey) > min_distance for ex, ey in centers):
-            centers.append((cx, cy))
-        if len(centers) >= max_results:
-            break
-    return centers
 
 def deployTroopsBuilder():
-    """Deploy Builder Base troops: giants -> hero -> witch. Giants and witches
-    both deploy over the same loon/balloon perimeter positions (electro dragon
-    positions didn't land on the base). Starts a background thread that
-    re-clicks the hero every 17s to heal him, and activates each witch's
-    ability (up to 3) 12-16s after deployment. Returns the heal-loop's stop
-    Event (or None if the hero wasn't found), so the caller can stop it once
-    the battle ends or troops are redeployed."""
-    logging.debug("Deploying builder base troops")
+    """Giants -> hero -> witches, then up to 3 witch abilities. Returns the
+    heal loop's stop Event (or None)."""
     hero_heal_stop = None
-
     try:
-        # Deploy Giants (same deploy points as the witches — electro dragon
-        # positions weren't landing on the base, so try the witch/loon spots)
         giant_pos = _locate_builder_button("troops/b_giant.PNG", "Giant button")
         if giant_pos:
-            try:
-                pyautogui.click(giant_pos)
-                time.sleep(0.5)
-                for x, y in balloon_positions:
-                    pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-                    time.sleep(0.1)
-                logging.info("Giants deployed")
-            except Exception:
-                logging.error(f"Error while deploying giants: {traceback.format_exc()}")
-        else:
-            logging.error("Giants NOT deployed — button not found")
-
-        # Deploy Hero
+            g.tap(*giant_pos)
+            time.sleep(0.5)
+            deploy_at(balloon_positions, jitter=10, delay=0.1)
         hero_pos = _locate_builder_button(["heros/b_hero.PNG", "heros/b_hero_1.PNG"], "Hero button")
         if hero_pos:
-            try:
-                pyautogui.click(hero_pos)
-                time.sleep(0.5)
-                pyautogui.click(b_hero_position[0] + randint(-5, 5), b_hero_position[1] + randint(-5, 5))
-                hero_heal_stop = threading.Event()
-                threading.Thread(target=_b_hero_heal_loop, args=(hero_pos, hero_heal_stop),
-                                 daemon=True, name="BHeroHeal").start()
-                logging.info("Hero deployed, heal loop started")
-            except Exception:
-                logging.error(f"Error while deploying hero: {traceback.format_exc()}")
-        else:
-            logging.error("Hero NOT deployed — button not found")
-
-        # Deploy Witch (reuse loon/balloon positions)
+            g.tap(*hero_pos)
+            time.sleep(0.5)
+            g.tap(b_hero_position[0], b_hero_position[1], jitter=5)
+            hero_heal_stop = threading.Event()
+            threading.Thread(target=_b_hero_heal_loop, args=(hero_heal_stop,),
+                             daemon=True, name="BHeroHeal").start()
         witch_pos = _locate_builder_button("troops/b_witch.PNG", "Witch button")
         if witch_pos:
-            try:
-                pyautogui.click(witch_pos)
-                time.sleep(0.5)
-                for x, y in balloon_positions:
-                    pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-                    time.sleep(0.1)
-                logging.info("Witches deployed")
-            except Exception:
-                logging.error(f"Error while deploying witches: {traceback.format_exc()}")
-        else:
-            logging.error("Witches NOT deployed — button not found")
+            g.tap(*witch_pos)
+            time.sleep(0.5)
+            deploy_at(balloon_positions, jitter=10, delay=0.1)
 
-        # Wait for all troops to settle, then activate every witch's ability —
-        # up to 3 witches, each with its own ability button on screen at once.
-        # Poll for up to ~25s total instead of one fixed-time check, since the
-        # buttons' appearance timing can vary between attacks.
         time.sleep(randint(12, 16))
-        witch_powers_clicked = 0
+        clicked = 0
         for attempt in range(10):
-            remaining = 3 - witch_powers_clicked
+            remaining = 3 - clicked
             if remaining <= 0:
                 break
-            positions = _locate_all_builder_buttons("troops/b_witch_power.PNG",
-                                                     confidence=0.75, max_results=remaining)
+            positions = _locate_all_builder_buttons("troops/b_witch_power.PNG", max_results=remaining)
             if not positions:
-                logging.debug(f"Witch power button(s) not found yet "
-                             f"(poll {attempt + 1}/10, clicked so far={witch_powers_clicked}/3)")
                 time.sleep(1)
                 continue
-            for (cx, cy) in positions:
-                try:
-                    pyautogui.click(cx, cy)
-                    witch_powers_clicked += 1
-                    logging.info(f"Witch ability #{witch_powers_clicked} activated at ({cx}, {cy})")
-                    time.sleep(0.4)
-                except Exception:
-                    logging.error(f"Error clicking witch power button at ({cx},{cy}): {traceback.format_exc()}")
-            time.sleep(1)  # let clicked buttons disappear before rescanning
-
-        if witch_powers_clicked == 0:
-            logging.error("Witch power NOT activated — no ability buttons found after extended search")
-        else:
-            logging.info(f"Total witch abilities activated: {witch_powers_clicked}/3")
-
-        logging.info("Builder base troop deployment complete")
+            for cx, cy in positions:
+                g.tap(cx, cy)
+                clicked += 1
+                time.sleep(0.4)
+            time.sleep(1)
+        logging.info(f"Witch abilities activated: {clicked}/3")
         return hero_heal_stop
     except Exception:
         logging.error(f"Unexpected error in deployTroopsBuilder: {traceback.format_exc()}")
@@ -846,521 +834,170 @@ def deployTroopsBuilder():
             hero_heal_stop.set()
         return None
 
-def finishBattleAndGoHomeBuilder(hero_heal_stop=None):
-    """Wait for the builder base 'return home' button and click it. If the
-    battle moves to a second battleground (b_secondbattle.PNG shows up first),
-    redeploy the same troops there before continuing to wait for home."""
-    logging.debug("Entering finishBattleAndGoHomeBuilder")
+
+def finishBattleAndGoHomeBuilder(hero_heal_stop=None, timeout=300):
     redeployed = False
+    end = time.time() + timeout
     try:
-        while True:
+        while time.time() < end:
             pos = locate_image("misc/b_home.PNG", retries=1)
             if pos:
-                pyautogui.click(pos)
+                g.tap(*pos)
                 updateTimestamp('_lastInteraction')
-                logging.info("Builder base battle ended, returning home")
                 time.sleep(4)
                 return True
-
             if not redeployed and locate_image("misc/b_secondbattle.PNG", retries=1):
-                logging.info("Second battleground detected — redeploying troops")
                 redeployed = True
                 if hero_heal_stop:
                     hero_heal_stop.set()
-                    hero_heal_stop = None
-                try:
-                    hero_heal_stop = deployTroopsBuilder()
-                except Exception:
-                    logging.error(f"Redeploy on second battleground failed: {traceback.format_exc()}")
-
+                hero_heal_stop = deployTroopsBuilder()
             time.sleep(1)
-    except Exception:
-        logging.error(f"Unexpected error in finishBattleAndGoHomeBuilder: {traceback.format_exc()}")
+        logging.error("Builder battle did not finish in time")
         return False
     finally:
         if hero_heal_stop:
             hero_heal_stop.set()
 
+
 def attackBuilderBase():
-    """Full Builder Base attack sequence — separate from the main-village flow."""
-    logging.debug("Starting builder base attack")
     hero_heal_stop = None
     try:
         if not startAttackingBuilder():
             return False
         hero_heal_stop = deployTroopsBuilder()
-        finishBattleAndGoHomeBuilder(hero_heal_stop)
-        logging.info("Builder base attack completed successfully")
-        return True
+        return finishBattleAndGoHomeBuilder(hero_heal_stop)
     except Exception:
         logging.error(f"Unexpected error in attackBuilderBase: {traceback.format_exc()}")
         if hero_heal_stop:
             hero_heal_stop.set()
         return False
 
+
 def zoomOutBuilderVillageHome():
-    """Zoom out fully on the Builder Base HOME village view (as opposed to
-    zoomOutBuilderBase(), which zooms the attack battlefield). No center-tap
-    afterward — live-verified that tapping the window center to "center the
-    base" can land on a building (Wall, Gold Storage, ...) and pop open its
-    info/upgrade tray; the Builder Base map is small enough to already fit
-    on screen without needing to be re-centered anyway."""
-    logging.debug("Zooming out builder base village")
-    try:
-        if not activate_game_window():
-            return False
-        pyautogui.keyDown('ctrl')
-        time.sleep(0.1)
-        for _ in range(5):
-            pyautogui.scroll(-500)
-            time.sleep(0.2)
-        pyautogui.keyUp('ctrl')
-        time.sleep(0.3)
-        logging.info("Builder base village zoomed out")
-        return True
-    except Exception:
-        logging.error(f"Failed to zoom out builder base village: {traceback.format_exc()}")
-        try:
-            pyautogui.keyUp('ctrl')
-        except Exception:
-            pass
-        return False
+    return g.zoom_out()
+
 
 def collectBuilderElixirCart():
-    """Every CONFIG['builder_cart_check_every'] Builder Base attacks: zoom
-    out to see the whole village, find the elixir cart (its on-screen
-    appearance varies, so try every known variant), collect it, then close
-    the collection popup."""
     logging.info("Checking for Builder Base elixir cart")
     try:
-        if not zoomOutBuilderVillageHome():
-            logging.error("Could not zoom out builder base village — skipping elixir cart check")
-            return False
-
+        zoomOutBuilderVillageHome()
         cart_pos = _locate_builder_button(
-            ["misc/elixir_cart.PNG", "misc/elixir_cart_1.PNG", "misc/elixir_cart_2.PNG"],
-            "Elixir cart"
-        )
+            ["misc/elixir_cart.PNG", "misc/elixir_cart_1.PNG", "misc/elixir_cart_2.PNG"], "Elixir cart")
         if not cart_pos:
-            logging.info("No elixir cart visible — nothing to collect")
             return False
-
-        pyautogui.click(cart_pos)
+        g.tap(*cart_pos)
         time.sleep(1)
-
-        collect_pos = locate_image("misc/collect.PNG")
-        if collect_pos:
-            pyautogui.click(collect_pos)
-            logging.info("Elixir cart collected")
-            time.sleep(1)
-        else:
-            logging.warning("Collect button not found after clicking elixir cart")
-
-        close_pos = locate_image("misc/elixir_cart_close.PNG")
-        if close_pos:
-            pyautogui.click(close_pos)
-            time.sleep(0.5)
-            logging.info("Elixir cart popup closed")
-        else:
-            logging.warning("Elixir cart close button not found")
-
+        g.tap_pos(locate_image("misc/collect.PNG"), "collect")
+        time.sleep(1)
+        g.tap_pos(locate_image("misc/elixir_cart_close.PNG"), "cart close")
+        time.sleep(0.5)
         return True
     except Exception:
         logging.error(f"Unexpected error in collectBuilderElixirCart: {traceback.format_exc()}")
         return False
 
+
+# ---------------------------------------------------------------------------
+#  ATTACK SEQUENCE
+# ---------------------------------------------------------------------------
+def _end_attack_after(seconds):
+    """Let the attack run `seconds`, then end it and go home."""
+    end = time.time() + seconds
+    while time.time() < end:
+        time.sleep(2)
+        _update_heartbeat()
+        if _find_return_home(g.screenshot()):   # battle already over (3 stars / out of troops)
+            break
+    finishBattleAndGoHome()
+
+
 def attack():
     """Handle full attack sequence."""
     logging.debug("Starting attack")
-
     if not activate_game_window():
         return False
 
-    # **BUILDER BASE MODE: separate attack flow, troops, and deploy positions**
     if CONFIG['builder_base']:
         return attackBuilderBase()
 
-    #collectorchecker()
     if not startAttacking():
+        g.go_home()
         return False
-    # if not zoomOutAndCenter():
-    #     return False
-    
-    # **RANKED MODE: Skip validation, attack directly**
+
     if CONFIG['ranked_mode']:
-        logging.info("Ranked mode enabled - skipping opponent validation")
-        if deployTroops():
-            # End battle in 1 min
-            time.sleep(60)
-            pyautogui.click(locate_image("misc/battle_screen.png"))
-            time.sleep(1.5)
-            pyautogui.click(locate_image("misc/end_ok.png"))
-            finishBattleAndGoHome()
-            # Delete saved gold region screenshots
-            for file in gold_region_files:
-                try:
-                    os.remove(file)
-                    logging.info(f"Deleted temp file: {file}")
-                except Exception as e:
-                    logging.warning(f"Failed to delete temp file {file}: {e}")
-            gold_region_files.clear()
-            logging.info("Ranked attack completed successfully")
-            return True
-        else:
-            logging.error("Troop deployment failed in ranked mode")
-            return False
-    
-    # **NORMAL MODE: Check opponent and iterate**
-    find_match_image = "misc/findmatch_ranked.png" if CONFIG['ranked_mode'] else "misc/find_match.png"
-    for attempt in range(20):
-        logging.debug(f"Attack attempt {attempt + 1}/20")
-        if isGoodOpponentAdvanced():
-            if deployTroops():
-                #end battle in 1 mnt
-                if CONFIG['ranked_mode']:
-                    time.sleep(120)
-                else:
-                    time.sleep(60)
-                pyautogui.click(locate_image("misc/battle_screen.png"))
-                time.sleep(1.5)
-                pyautogui.click(locate_image("misc/end_ok.png"))
-                finishBattleAndGoHome()
-                # Delete saved gold region screenshots
-                for file in gold_region_files:
-                    try:
-                        os.remove(file)
-                        logging.info(f"Deleted temp file: {file}")
-                    except Exception as e:
-                        logging.warning(f"Failed to delete temp file {file}: {e}")
-                gold_region_files.clear()
-                logging.info("Attack completed successfully")
-                return True
-            else:
-                logging.error("Troop deployment failed")
-                return False
-        elif not nextOpponent():
-            logging.error("Next opponent failed")
-            return False
-    logging.warning("No suitable opponent found after 20 attempts")
-    return True
-
-def nextOpponent() -> bool:
-    """Skip to next opponent."""
-    logging.debug("Entering nextOpponent")
-    try:
-        pos = locate_image("misc/next_opponent.png")
-        if not pos:
-            logging.error("Next opponent button not found")
-            return False
-        pyautogui.click(pos)
-        updateTimestamp('_lastInteraction')
-        time.sleep(3)
-        
-        for i in range(30):
-            if locate_image("misc/battle_screen.png"):
-                logging.info("Next battle screen detected")
-                time.sleep(3)
-                return True
-            time.sleep(1)
-            logging.debug(f"Waiting for next battle screen, attempt {i + 1}/30")
-        logging.error("Next battle screen not found after 30 seconds")
-        return False
-    except Exception as e:
-        logging.error(f"Error in nextOpponent: {traceback.format_exc()}")
-        return False
-
-def startAttacking():
-    """Start the attack by clicking attack -> find_match -> wait for battle screen."""
-    logging.debug("Starting attack process")
-
-    # Step 1: Locate and click attack button
-    attack_btn = locate_image("misc/attack_button.png")
-    if not attack_btn:
-        logging.error("Attack button not found")
-        return False
-    pyautogui.click(attack_btn)
-    logging.info("Clicked attack button")
-    time.sleep(2)
-
-    # Step 2: Locate and click find_match button (different for ranked mode)
-    find_match_btn = None
-    find_match_image = "misc/findmatch_ranked.png" if CONFIG['ranked_mode'] else "misc/find_match.png"
-    
-    for i in range(10):
-        find_match_btn = locate_image(find_match_image)
-        if find_match_btn:
-            break
-        time.sleep(2)
-
-    if not find_match_btn:
-        logging.error(f"Find match button not found ({find_match_image})")
-        return False
-    pyautogui.click(find_match_btn)
-    logging.info(f"Clicked find match button ({'RANKED' if CONFIG['ranked_mode'] else 'NORMAL'} mode)")
-    time.sleep(2)
-
-    # Step 3: Click main attack button
-    attack_btn = locate_image("misc/attack_button_main.png")
-    if not attack_btn:
-        logging.error("Attack button main not found")
-        return False
-    pyautogui.click(attack_btn)
-    logging.info("Clicked attack button main")
-    time.sleep(1)
-
-    # **RANKED MODE: Handle confirmation popup**
-    if CONFIG['ranked_mode']:
-        logging.info("Ranked mode: Looking for confirmation attack button")
-        ranked_confirm_btn = None
-        for i in range(10):
-            ranked_confirm_btn = locate_image("misc/attack_confirm_ranked.png")
-            if ranked_confirm_btn:
-                break
-            time.sleep(1)
-        
-        if not ranked_confirm_btn:
-            logging.error("Ranked confirmation attack button not found")
-            return False
-        
-        pyautogui.click(ranked_confirm_btn)
-        logging.info("Clicked ranked confirmation attack button")
-        time.sleep(2)
-    battlescreen_image = "misc/battle_screen_ranked.png" if CONFIG['ranked_mode'] else "misc/battle_screen.png"
-    # Step 4: Wait until battle screen appears
-    logging.info("Waiting for battle screen...")
-    for i in range(CONFIG['battle_wait_timeout']):
-        if locate_image(battlescreen_image):
-            logging.info("Battle screen detected")
-            return True
-        time.sleep(1)
-
-    logging.error(f"Battle screen not found after {CONFIG['battle_wait_timeout']} seconds")
-    return False
-
-# def collectorchecker():
-#     gold_collector = locate_image("misc/gold_mine.png")
-#     elixir_collector = locate_image("misc/elixir_collector.png")
-#     dark_collector = locate_image("misc/de_drill.png")
-#     pyautogui.click(gold_collector)
-#     pyautogui.click(elixir_collector)
-#     pyautogui.click(dark_collector)
-# def trainTroops():
-#     camp = locate_image("misc/camp.png")
-#     if not camp:
-#         camp = locate_image("misc/camp1.png")
-#     pyautogui.click(camp)
-#     time.sleep(1)
-#     pyautogui.click(locate_image("misc/train.PNG"))
-#     time.sleep(1)
-#     pyautogui.click(locate_image("misc/train2.PNG"))
-#     time.sleep(1)
-#     pyautogui.click(locate_image("misc/train3.PNG"))
-#     time.sleep(1)
-#     pyautogui.click(locate_image("misc/close_barracks.PNG"))
-def capture_battlefield():
-    """Captures a specific area on LDPlayer based on defined coordinates."""
-    try:
-        windows = gw.getWindowsWithTitle("LDPlayer")
-        if not windows:
-            logging.error("LDPlayer window not found for battlefield capture")
-            return None
-        game_window = windows[0]
-        base_x, base_y = game_window.left, game_window.top
-
-        # Define bounding box based on user-defined coordinates
-        min_x, min_y = 257, 36
-        max_x, max_y = 1047, 583
-        width = max_x - min_x
-        height = max_y - min_y
-
-        screenshot = pyautogui.screenshot(region=(base_x + min_x, base_y + min_y, width, height))
-        filepath = "misc/battlefield.png"
-        screenshot.save(filepath)
-        logging.info("Battlefield screenshot saved (custom area)")
-        return filepath
-    except Exception as e:
-        logging.error(f"Failed to capture battlefield: {traceback.format_exc()}")
-        return None
-    except Exception as e:
-        logging.error(f"Failed to capture battlefield: {traceback.format_exc()}")
-        return None
-
-
-
-def find_defense_positions(template_path, battlefield_image, threshold=0.75):
-    """Finds key defense structures using template matching."""
-    try:
-        img = cv2.imread(battlefield_image)
-        template = cv2.imread(template_path, 0)
-        gray_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-        res = cv2.matchTemplate(gray_img, template, cv2.TM_CCOEFF_NORMED)
-        loc = np.where(res >= threshold)
-        positions = list(zip(*loc[::-1]))  # Convert to list of (x, y)
-
-        logging.info(f"Found {len(positions)} instances of {template_path}")
-        return positions
-    except Exception as e:
-        logging.error(f"Error in find_defense_positions: {traceback.format_exc()}")
-        return []
-
-def detect_dead_base():
-    """Detects if the base has full collectors => Dead base."""
-    battle_img = capture_battlefield()
-    
-    # COMMENT OUT THESE LINES:
-    # gold_mines = find_defense_positions("misc/gold_mine_full.png", battle_img)
-    # elixir_collectors = find_defense_positions("misc/elixir_collector_full.png", battle_img)
-    
-    # Instead, return False or implement different logic
-    return False  # Or implement different base detection logic
-def isGoodOpponentAdvanced():
-    """Just use the regular gold check without structure analysis."""
-    logging.debug("Using basic gold evaluation only")
-    gold_check = isGoodOpponent()  # Use existing gold threshold logic
-    
-    if gold_check:
-        logging.info("Base approved by gold check")
+        logging.info("Ranked mode - attacking without opponent check")
+        deployTroops()
+        if not CONFIG['goblin_attack']:
+            _end_attack_after(CONFIG['ranked_battle_seconds'])
+        logging.info("Ranked attack completed")
         return True
-    logging.info("Base rejected by gold check")
+
+    for attempt in range(CONFIG['max_attack_attempts']):
+        logging.debug(f"Attack attempt {attempt + 1}/{CONFIG['max_attack_attempts']}")
+        _update_heartbeat()
+        if isGoodOpponentAdvanced():
+            deployTroops()
+            if not CONFIG['goblin_attack']:
+                _end_attack_after(CONFIG['battle_seconds'])
+            logging.info("Attack completed successfully")
+            return True
+        if not nextOpponent():
+            logging.error("Next opponent failed")
+            finishBattleAndGoHome()
+            return False
+    logging.warning("No suitable opponent found - leaving")
+    finishBattleAndGoHome()
     return False
-# -----------------------------
-# Smart Spell Targeting
-# -----------------------------
-def deploy_rage_smart():
-    """Deploy Rage Spell near real-time troop clusters."""
-    battle_img = capture_battlefield()
-    troop_centers = find_troop_clusters(battle_img)
-
-    spell_icon = locate_image("troops/rage_spell.PNG")
-    if spell_icon and troop_centers:
-        pyautogui.click(spell_icon)
-        time.sleep(0.3)
-        for x, y in troop_centers[:2]:  # Limit to 2 Rage placements
-            pyautogui.click(x + randint(-10, 10), y + randint(-10, 10))
-            time.sleep(0.2)
-        logging.info("Smart Rage Spells deployed near troop clusters")
 
 
-def deploy_freeze_smart():
-    """Deploy Freeze Spell on high-value defenses like Inferno Tower."""
-    battle_img = capture_battlefield()
-    infernos = find_defense_positions("misc/inferno_tower.png", battle_img)
-    air_defense = find_defense_positions("misc/air_defense.png", battle_img)
-
-    if infernos:
-        spell_icon = locate_image("troops/freez_spell.PNG")
-        if spell_icon:
-            pyautogui.click(spell_icon)
-            time.sleep(0.3)
-            for pos in infernos[:3]:  # Freeze up to 3 targets
-                x, y = pos
-                pyautogui.click(x + randint(-5, 5), y + randint(-5, 5))
-                time.sleep(0.2)
-            logging.info("Smart Freeze Spells deployed")
-        else:
-            logging.warning("Freeze spell icon not found")
-    else:
-        if air_defense:
-            spell_icon = locate_image("troops/freez_spell.PNG")
-            if spell_icon:
-                pyautogui.click(spell_icon)
-                time.sleep(0.3)
-                for pos in air_defense[:3]:  # Freeze up to 3 targets
-                    x, y = pos
-                    pyautogui.click(x + randint(-5, 5), y + randint(-5, 5))
-                    time.sleep(0.2)
-                logging.info("Smart Freeze Spells deployed")
-            else:
-                logging.warning("Freeze spell icon not found")
-        else:
-            logging.info("No Inferno Towers found for freezing")
-            pyautogui.click(locate_image("troops/freez_spell.PNG"))
-            time.sleep(0.5)
-            for x, y in freeze_spell_positions:
-                pyautogui.click(x + randint(-5, 5), y + randint(-5, 5))
-def find_troop_clusters(image_path):
-    """Detects blue-colored troop blobs (Electro Dragons / Balloons)."""
-    img = cv2.imread(image_path)
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-
-    # Adjusted blue range for better accuracy
-    lower_blue = np.array([90, 80, 50])
-    upper_blue = np.array([130, 255, 255])
-
-    mask = cv2.inRange(hsv, lower_blue, upper_blue)
-    kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    mask = cv2.dilate(mask, kernel, iterations=2)
-
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    positions = []
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area > 100:  # Increased threshold to filter small noise
-            x, y, w, h = cv2.boundingRect(cnt)
-            center = (x + w // 2, y + h // 2)
-            positions.append(center)
-
-    logging.info(f"Detected {len(positions)} troop clusters")
-    return positions
-def _click_close_image():
-    """Search for Close_Btn.png on screen and click it — used by watchdogs."""
-    try:
-        pos = pyautogui.locateCenterOnScreen("Close_Btn.png", confidence=0.8)
-        if pos:
-            logging.warning(f"[WATCHDOG] Close button found at {pos} — clicking")
-            pyautogui.click(pos)
-        else:
-            logging.warning("[WATCHDOG] Close_Btn.png not found on screen")
-    except Exception:
-        logging.warning(f"[WATCHDOG] Error finding close button: {traceback.format_exc()}")
-
-
+# ---------------------------------------------------------------------------
+#  MONITOR / SESSION
+# ---------------------------------------------------------------------------
 def _update_heartbeat():
-    """Signal that the bot is making progress."""
     global _last_heartbeat
     _last_heartbeat = time.time()
 
 
 def _bot_monitor(stop_event):
-    """
-    Background thread — runs every 5 seconds while the bot is active.
-    Checks two conditions independently:
-      1. 'Are you there?' AFK prompt  → click reloadgame.png
-      2. No heartbeat for >4 minutes  → click Close_Btn.png to escape stuck screen
-    """
+    """Background thread (every 5 s): handles the 'Anyone there?' reload
+    popup, and if nothing has progressed for 4 minutes tries to get back to
+    the home screen."""
+    global _paused_until
     _update_heartbeat()
-    while not stop_event.wait(5):   # wakes immediately when stop_event is set
-        # ── AFK prompt check ─────────────────────────────────────────────
+    while not stop_event.wait(5):
         try:
-            pos = pyautogui.locateCenterOnScreen("misc/areyouthere.png", confidence=0.8)
-            if pos:
-                logging.warning("[MONITOR] 'Are you there?' detected — restarting game")
-                try:
-                    reload_pos = pyautogui.locateCenterOnScreen("misc/reloadgame.png", confidence=0.8)
-                    pyautogui.click(reload_pos if reload_pos else pos)
-                    time.sleep(15)
-                    activate_game_window()
-                except Exception:
-                    logging.error(f"[MONITOR] reload error: {traceback.format_exc()}")
+            img = g.screenshot()
+            if g.connection_lost(img):
+                now = time.time()
+                if _paused_until == 0.0:
+                    _paused_until = now + CONFIG['reconnect_wait_min'] * 60
+                    logging.warning(f"[MONITOR] Village opened on another device - pausing "
+                                    f"{CONFIG['reconnect_wait_min']} min before reloading")
+                elif now >= _paused_until:
+                    g.reload_after_connection_lost()
+                    _paused_until = 0.0
+                _update_heartbeat()
+                continue
+            if _paused_until and not g.connection_lost(img):
+                _paused_until = 0.0
+            if g.find("ui/anyone_there.png", conf=0.8, img=img) or g.find("ui/reload_game.png", conf=0.85, img=img):
+                logging.warning("[MONITOR] 'Anyone there?' detected - reloading game")
+                g.handle_popups(img)
                 _update_heartbeat()
         except Exception:
-            pass  # image not found or screenshot error — normal
-
-        # ── Stuck detection (no progress for 4 minutes) ───────────────────
+            pass
         if _last_heartbeat > 0 and (time.time() - _last_heartbeat) > 240:
-            logging.warning("[MONITOR] No heartbeat for >4 min — clicking close button")
-            _click_close_image()
-            _update_heartbeat()   # reset so we don't spam every 5s
+            logging.warning("[MONITOR] No progress for >4 min - returning to home screen")
+            try:
+                g.save_debug("monitor_stuck")
+                g.go_home()
+            except Exception:
+                logging.error(f"[MONITOR] recovery failed: {traceback.format_exc()}")
+            _update_heartbeat()
 
 
 def cleanup_session():
-    """Truncate the log file and delete all debug/temp PNG images."""
-    log_file = 'coc_bot_detailed.log'
-
-    # Close existing log handlers, clear the file, then re-attach
+    """Truncate the log file and delete debug/temp images."""
     root_logger = logging.getLogger()
     for handler in root_logger.handlers[:]:
         try:
@@ -1368,64 +1005,49 @@ def cleanup_session():
         except Exception:
             pass
         root_logger.removeHandler(handler)
-
     try:
-        open(log_file, 'w').close()
+        open(LOG_FILE, 'w').close()
     except Exception:
         pass
-
-    logging.basicConfig(
-        filename=log_file,
-        level=logging.DEBUG,
-        format='%(asctime)s - %(levelname)s - %(funcName)s - %(message)s'
-    )
-
-    # Delete debug PNG files produced by wall.py and the gold-region OCR
+    logging.basicConfig(filename=LOG_FILE, level=logging.DEBUG,
+                        format='%(asctime)s - %(levelname)s - %(funcName)s - %(message)s')
     deleted = 0
-    for pattern in ['debug_*.png', 'ocr_*.png', 'gold_region_*.png']:
-        for f in glob.glob(pattern):
+    for pattern in ['debug_*.png', 'ocr_*.png', 'gold_region_*.png', os.path.join('logs', '*.png')]:
+        for f in glob.glob(os.path.join(g.BASE_DIR, pattern)):
             try:
                 os.remove(f)
                 deleted += 1
             except Exception:
                 pass
-
     logging.info(f"Session cleanup: log cleared, {deleted} debug image(s) removed")
 
 
-def run_wall_upgrades():
-    """
-    Attempt to upgrade as many walls as current resources allow.
-    Runs silently — results go to the log file only.
-    """
+def run_wall_upgrades(max_walls=50):
+    """Upgrade as many walls as resources/builders allow."""
     global walls_this_session
-
     if not WALL_UPGRADE_AVAILABLE:
         logging.warning("Wall upgrade skipped: wall.py not available")
         return
-
+    if CONFIG['builder_base']:
+        logging.info("Wall upgrade skipped in Builder Base mode")
+        return
     logging.info("Wall upgrade check triggered")
-    CONTINUE_ON = {"UPGRADED_WITH_GOLD", "UPGRADED_WITH_ELIXIR", "UPGRADED"}
     upgraded = 0
-
     try:
-        _wall.activate_game_window()   # sync wall module's window coords
-        while True:
+        for _ in range(max_walls):
             result = _wall.upgrade_wall()
             logging.info(f"Wall upgrade result: {result}")
-            if result in CONTINUE_ON:
-                upgraded += 1
-                walls_this_session += 1
-            else:
+            _update_heartbeat()
+            if result not in _wall.UPGRADED:
                 break
+            upgraded += 1
+            walls_this_session += 1
     except Exception:
         logging.error(f"Wall upgrade error: {traceback.format_exc()}")
-
-    logging.info(f"Wall upgrade session complete — {upgraded} wall(s) upgraded")
+    logging.info(f"Wall upgrade session complete - {upgraded} wall(s) upgraded")
 
 
 def main_loop():
-    """Main automation loop."""
     logging.info("Starting Clash of Clans bot")
     while True:
         try:
@@ -1433,9 +1055,10 @@ def main_loop():
             time.sleep(5)
         except KeyboardInterrupt:
             break
-        except Exception as e:
+        except Exception:
             logging.error(traceback.format_exc())
             time.sleep(5)
+
 
 if __name__ == "__main__":
     import tkinter as tk
@@ -1444,142 +1067,96 @@ if __name__ == "__main__":
     bot_running = False
     start_time = None
     MAX_RUNTIME = timedelta(hours=4)
-
     bot_thread = None
 
+    def _toggle(key, btn, label, on_color):
+        CONFIG[key] = not CONFIG[key]
+        btn.config(text=f"{label}: {'ON' if CONFIG[key] else 'OFF'}",
+                   bg=on_color if CONFIG[key] else "gray")
+        logging.info(f"{label}: {CONFIG[key]}")
+
     def toggle_ranked_mode():
-        CONFIG['ranked_mode'] = not CONFIG['ranked_mode']
-        ranked_btn.config(
-            text=f"Ranked: {'ON' if CONFIG['ranked_mode'] else 'OFF'}",
-            bg="orange" if CONFIG['ranked_mode'] else "gray",
-        )
-        logging.info(f"Ranked mode: {CONFIG['ranked_mode']}")
+        _toggle('ranked_mode', ranked_btn, "Ranked", "orange")
 
     def toggle_wall_upgrade():
-        CONFIG['wall_upgrade'] = not CONFIG['wall_upgrade']
-        wall_btn.config(
-            text=f"Wall Upgrade: {'ON' if CONFIG['wall_upgrade'] else 'OFF'}",
-            bg="green" if CONFIG['wall_upgrade'] else "gray",
-        )
-        logging.info(f"Wall upgrade: {CONFIG['wall_upgrade']}")
+        _toggle('wall_upgrade', wall_btn, "Wall Upgrade", "green")
 
     def toggle_event_troops():
-        CONFIG['event_troops'] = not CONFIG['event_troops']
-        event_troop_btn.config(
-            text=f"Event Troops: {'ON' if CONFIG['event_troops'] else 'OFF'}",
-            bg="purple" if CONFIG['event_troops'] else "gray",
-        )
-        logging.info(f"Event troops: {CONFIG['event_troops']}")
+        _toggle('event_troops', event_troop_btn, "Event Troops", "purple")
 
     def toggle_builder_base():
-        CONFIG['builder_base'] = not CONFIG['builder_base']
-        builder_base_btn.config(
-            text=f"Builder Base: {'ON' if CONFIG['builder_base'] else 'OFF'}",
-            bg="brown" if CONFIG['builder_base'] else "gray",
-        )
-        logging.info(f"Builder base mode: {CONFIG['builder_base']}")
+        _toggle('builder_base', builder_base_btn, "Builder Base", "brown")
 
     def toggle_ai_deploy():
-        CONFIG['ai_deploy'] = not CONFIG['ai_deploy']
-        ai_deploy_btn.config(
-            text=f"AI Deploy: {'ON' if CONFIG['ai_deploy'] else 'OFF'}",
-            bg="#0af" if CONFIG['ai_deploy'] else "gray",
-        )
-        logging.info(f"AI Deploy: {CONFIG['ai_deploy']}")
+        _toggle('ai_deploy', ai_deploy_btn, "AI Deploy", "#0af")
 
     def open_settings_window():
-        """All the configurable variables live in a separate popup now,
-        opened via the gear button — keeps the main window to just the
-        toggles/status/controls. A single 'Save & Exit' button validates and
-        applies every field, then closes the popup; on a bad value it stays
-        open and shows what needs fixing instead of closing."""
         win = tk.Toplevel(root)
         win.title("Settings")
         win.attributes("-topmost", True)
         win.configure(bg="black")
         win.resizable(False, False)
-        win.geometry(f"+{root.winfo_x() - 190}+{root.winfo_y()}")
+        win.geometry(f"+{max(0, root.winfo_x() - 230)}+{root.winfo_y()}")
         win.transient(root)
         win.grab_set()
-
-        tk.Label(win, text="⚙ Settings", fg="white", bg="black",
+        tk.Label(win, text="Settings", fg="white", bg="black",
                  font=("Arial", 11, "bold")).pack(pady=(10, 6))
 
         def _row(label, default):
             row = tk.Frame(win, bg="black")
             row.pack(fill=tk.X, padx=10, pady=3)
             tk.Label(row, text=label, fg="white", bg="black",
-                     font=("Arial", 9), width=16, anchor="w").pack(side=tk.LEFT)
+                     font=("Arial", 9), width=18, anchor="w").pack(side=tk.LEFT)
             var = tk.StringVar(value=str(default))
-            tk.Entry(row, textvariable=var, font=("Arial", 9),
-                     bg="#222", fg="white", insertbackground="white",
-                     relief="flat", width=10).pack(side=tk.RIGHT)
+            tk.Entry(row, textvariable=var, font=("Arial", 9), bg="#222", fg="white",
+                     insertbackground="white", relief="flat", width=11).pack(side=tk.RIGHT)
             return var
 
-        wall_price_var  = _row("Wall Price", _wall.WALL_PRICE if WALL_UPGRADE_AVAILABLE else 2_400_000)
-        min_gold_var    = _row("Min Gold Atk", CONFIG['min_gold_to_attack'])
-        check_every_var = _row("Wall Check Every(N)", CONFIG['wall_check_every'])
-        event_count_var = _row("Event Troops#", CONFIG['event_troop_count'])
-        cart_every_var  = _row("Cart Check Every(N)", CONFIG['builder_cart_check_every'])
-
-        err_lbl = tk.Label(win, text="", fg="#f55", bg="black",
-                           font=("Arial", 8), wraplength=210, justify="left")
+        fields = {
+            'wall_price':  _row("Wall Price", _wall.WALL_PRICE if WALL_UPGRADE_AVAILABLE else 4_000_000),
+            'min_gold':    _row("Min Gold Atk", CONFIG['min_gold_to_attack']),
+            'wall_every':  _row("Wall Check Every(N)", CONFIG['wall_check_every']),
+            'event_count': _row("Event Troops#", CONFIG['event_troop_count']),
+            'cart_every':  _row("Cart Check Every(N)", CONFIG['builder_cart_check_every']),
+            'battle_secs': _row("Battle Seconds", CONFIG['battle_seconds']),
+        }
+        err_lbl = tk.Label(win, text="", fg="#f55", bg="black", font=("Arial", 8),
+                           wraplength=230, justify="left")
         err_lbl.pack(padx=10, pady=(4, 0))
 
+        def _int(var):
+            return int(var.get().replace(",", "").replace("_", "").replace(" ", ""))
+
         def save_and_exit():
-            errors = []
-            try:
-                wp = int(wall_price_var.get().replace(",", "").replace("_", ""))
-                if WALL_UPGRADE_AVAILABLE:
-                    _wall.WALL_PRICE = wp
-            except ValueError:
-                errors.append("Wall Price")
-
-            try:
-                mg = int(min_gold_var.get().replace(",", "").replace("_", ""))
-                CONFIG['min_gold_to_attack'] = mg
-            except ValueError:
-                errors.append("Min Gold")
-
-            try:
-                ce = int(check_every_var.get())
-                CONFIG['wall_check_every'] = max(1, ce)
-            except ValueError:
-                errors.append("Wall Check Every")
-
-            try:
-                ec = int(event_count_var.get())
-                CONFIG['event_troop_count'] = max(1, ec)
-            except ValueError:
-                errors.append("Event Troops#")
-
-            try:
-                cce = int(cart_every_var.get())
-                CONFIG['builder_cart_check_every'] = max(1, cce)
-            except ValueError:
-                errors.append("Cart Check Every")
-
+            errors, vals = [], {}
+            for k, var in fields.items():
+                try:
+                    vals[k] = _int(var)
+                except ValueError:
+                    errors.append(k)
             if errors:
                 err_lbl.config(text=f"Bad value: {', '.join(errors)}")
                 return
-
-            logging.info(f"Settings saved — WallPrice={_wall.WALL_PRICE if WALL_UPGRADE_AVAILABLE else 'N/A'} "
-                         f"MinGold={CONFIG['min_gold_to_attack']} WallCheckEvery={CONFIG['wall_check_every']} "
-                         f"EventTroopCount={CONFIG['event_troop_count']} "
-                         f"CartCheckEvery={CONFIG['builder_cart_check_every']}")
+            if WALL_UPGRADE_AVAILABLE:
+                _wall.WALL_PRICE = vals['wall_price']
+            CONFIG['min_gold_to_attack'] = vals['min_gold']
+            CONFIG['wall_check_every'] = max(1, vals['wall_every'])
+            CONFIG['event_troop_count'] = max(1, vals['event_count'])
+            CONFIG['builder_cart_check_every'] = max(1, vals['cart_every'])
+            CONFIG['battle_seconds'] = max(10, vals['battle_secs'])
+            logging.info(f"Settings saved: {vals}")
             win.destroy()
 
-        tk.Button(win, text="Save & Exit", command=save_and_exit,
-                  bg="#2a7", fg="white", font=("Arial", 9, "bold")).pack(fill=tk.X, padx=10, pady=(8, 12))
+        tk.Button(win, text="Save & Exit", command=save_and_exit, bg="#2a7", fg="white",
+                  font=("Arial", 9, "bold")).pack(fill=tk.X, padx=10, pady=(8, 12))
 
     def start_bot():
         global bot_running, bot_thread, start_time, _monitor_stop_evt
         if not bot_running:
             bot_running = True
             start_time = datetime.now()
-            status_label.config(text="Status: Running ✅", fg="green")
+            status_label.config(text="Status: Running", fg="green")
             update_timer()
-            # Start background monitor thread
             _monitor_stop_evt = threading.Event()
             threading.Thread(target=_bot_monitor, args=(_monitor_stop_evt,),
                              daemon=True, name="BotMonitor").start()
@@ -1588,14 +1165,13 @@ if __name__ == "__main__":
             logging.info("Bot started from GUI")
             root.iconify()
 
-
     def stop_bot():
         global bot_running, _monitor_stop_evt
         bot_running = False
         if _monitor_stop_evt:
             _monitor_stop_evt.set()
             _monitor_stop_evt = None
-        status_label.config(text="Status: Stopped ⛔", fg="red")
+        status_label.config(text="Status: Stopped", fg="red")
         timer_label.config(text="Elapsed: 00:00:00")
         logging.info("Bot stop requested from GUI")
 
@@ -1606,7 +1182,6 @@ if __name__ == "__main__":
             root.after(1000, update_timer)
         else:
             timer_label.config(text="Elapsed: 00:00:00")
-
 
     def restart_bot():
         stop_bot()
@@ -1619,14 +1194,11 @@ if __name__ == "__main__":
         cleanup_session()
         attack_count = 0
         walls_this_session = 0
-        logging.info("Main loop wrapper started")
+        logging.info(f"Main loop wrapper started (backend={g.backend().name})")
 
-        # Initial wall upgrade check before first attack
         if CONFIG['wall_upgrade']:
             logging.info("Initial wall upgrade check at session start")
             run_wall_upgrades()
-
-        # Initial Builder Base elixir cart check before the first attack
         if CONFIG['builder_base']:
             logging.info("Initial Builder Base elixir cart check at session start")
             collectBuilderElixirCart()
@@ -1636,101 +1208,87 @@ if __name__ == "__main__":
             try:
                 if datetime.now() - session_start > MAX_RUNTIME:
                     logging.info("Max runtime of 4 hours reached. Stopping bot.")
-                    stop_bot()
+                    root.after(0, stop_bot)
                     break
-
+                if _paused_until:
+                    time.sleep(10)
+                    _update_heartbeat()
+                    continue
                 _update_heartbeat()
                 success = attack()
                 _update_heartbeat()
-
                 if success:
                     attack_count += 1
                     logging.info(f"Successful attacks this session: {attack_count}")
-
-                    # Wall upgrade check every N successful attacks
                     n = CONFIG['wall_check_every']
-                    if (CONFIG['wall_upgrade'] and n > 0 and attack_count % n == 0):
-                        logging.info(f"Attack #{attack_count}: triggering wall upgrade check")
+                    if CONFIG['wall_upgrade'] and n > 0 and attack_count % n == 0:
                         run_wall_upgrades()
                         _update_heartbeat()
-
-                    # Builder Base elixir cart check every N successful attacks
                     cn = CONFIG['builder_cart_check_every']
-                    if (CONFIG['builder_base'] and cn > 0 and attack_count % cn == 0):
-                        logging.info(f"Attack #{attack_count}: checking Builder Base elixir cart")
+                    if CONFIG['builder_base'] and cn > 0 and attack_count % cn == 0:
                         collectBuilderElixirCart()
                         _update_heartbeat()
-
-                time.sleep(30)
+                time.sleep(5)
             except KeyboardInterrupt:
                 break
-            except Exception as e:
+            except Exception:
                 logging.error(traceback.format_exc())
-                time.sleep(60)
+                time.sleep(30)
 
-    # GUI Setup
     root = tk.Tk()
     root.title("C")
     root.attributes("-topmost", True)
-    root.geometry("140x335+1220+10")
+    root.geometry("150x355+1220+10")
     root.resizable(False, False)
     root.configure(bg="black")
 
-    # ── Status / timer ────────────────────────────────────────────────────
-    status_label = tk.Label(root, text="Status: Stopped", fg="red", bg="black",
-                            font=("Arial", 10, "bold"))
+    status_label = tk.Label(root, text="Status: Stopped", fg="red", bg="black", font=("Arial", 10, "bold"))
     status_label.pack(pady=2)
-
-    timer_label = tk.Label(root, text="Elapsed: 00:00:00", fg="yellow", bg="black",
-                           font=("Arial", 10))
+    timer_label = tk.Label(root, text="Elapsed: 00:00:00", fg="yellow", bg="black", font=("Arial", 10))
     timer_label.pack(pady=2)
-
-    wall_count_label = tk.Label(root, text="Walls Upgraded: 0", fg="cyan", bg="black",
-                                font=("Arial", 9))
+    wall_count_label = tk.Label(root, text="Walls Upgraded: 0", fg="cyan", bg="black", font=("Arial", 9))
     wall_count_label.pack(pady=1)
+    backend_label = tk.Label(root, text="Backend: ...", fg="#888", bg="black", font=("Arial", 8))
+    backend_label.pack(pady=0)
 
-    def _refresh_wall_count():
+    def _refresh_labels():
         wall_count_label.config(text=f"Walls Upgraded: {walls_this_session}")
-        root.after(2000, _refresh_wall_count)
+        root.after(2000, _refresh_labels)
 
-    _refresh_wall_count()
+    def _detect_backend():
+        try:
+            name = g.backend().name if g.is_ready() else "NOT CONNECTED"
+        except Exception:
+            name = "NOT CONNECTED"
+        root.after(0, lambda: backend_label.config(text=f"Backend: {name}",
+                                                   fg="#6c6" if name != "NOT CONNECTED" else "#f55"))
 
-    # ── Toggle buttons ────────────────────────────────────────────────────
+    _refresh_labels()
+    threading.Thread(target=_detect_backend, daemon=True).start()
+
     ranked_btn = tk.Button(root, text="Ranked: OFF", command=toggle_ranked_mode,
                            bg="gray", fg="white", font=("Arial", 9, "bold"))
     ranked_btn.pack(fill=tk.X, padx=4, pady=1)
-
     wall_btn = tk.Button(root, text="Wall Upgrade: OFF", command=toggle_wall_upgrade,
                          bg="gray", fg="white", font=("Arial", 9, "bold"))
     wall_btn.pack(fill=tk.X, padx=4, pady=1)
-
     event_troop_btn = tk.Button(root, text="Event Troops: OFF", command=toggle_event_troops,
                                 bg="gray", fg="white", font=("Arial", 9, "bold"))
     event_troop_btn.pack(fill=tk.X, padx=4, pady=1)
-
     builder_base_btn = tk.Button(root, text="Builder Base: OFF", command=toggle_builder_base,
                                  bg="gray", fg="white", font=("Arial", 9, "bold"))
     builder_base_btn.pack(fill=tk.X, padx=4, pady=1)
-
     ai_deploy_btn = tk.Button(root, text="AI Deploy: OFF", command=toggle_ai_deploy,
                               bg="gray", fg="white", font=("Arial", 9, "bold"))
     ai_deploy_btn.pack(fill=tk.X, padx=4, pady=1)
 
-    # ── Settings (gear) button — opens the popup with all configurable
-    # variables, replacing the old always-visible inline settings block ────
-    sep = tk.Frame(root, height=1, bg="#444")
-    sep.pack(fill=tk.X, padx=4, pady=4)
+    tk.Frame(root, height=1, bg="#444").pack(fill=tk.X, padx=4, pady=4)
+    tk.Button(root, text="Settings", command=open_settings_window,
+              bg="#333", fg="white", font=("Arial", 9, "bold")).pack(fill=tk.X, padx=4, pady=1)
+    tk.Frame(root, height=1, bg="#444").pack(fill=tk.X, padx=4, pady=3)
 
-    settings_btn = tk.Button(root, text="⚙ Settings", command=open_settings_window,
-                             bg="#333", fg="white", font=("Arial", 9, "bold"))
-    settings_btn.pack(fill=tk.X, padx=4, pady=1)
-
-    sep2 = tk.Frame(root, height=1, bg="#444")
-    sep2.pack(fill=tk.X, padx=4, pady=3)
-
-    # ── Control buttons ───────────────────────────────────────────────────
-    tk.Button(root, text="Start",   command=start_bot,   bg="green", fg="white").pack(fill=tk.X, padx=4, pady=1)
-    tk.Button(root, text="Stop",    command=stop_bot,    bg="red",   fg="white").pack(fill=tk.X, padx=4, pady=1)
-    tk.Button(root, text="Restart", command=restart_bot, bg="blue",  fg="white").pack(fill=tk.X, padx=4, pady=1)
+    tk.Button(root, text="Start", command=start_bot, bg="green", fg="white").pack(fill=tk.X, padx=4, pady=1)
+    tk.Button(root, text="Stop", command=stop_bot, bg="red", fg="white").pack(fill=tk.X, padx=4, pady=1)
+    tk.Button(root, text="Restart", command=restart_bot, bg="blue", fg="white").pack(fill=tk.X, padx=4, pady=1)
 
     root.mainloop()
