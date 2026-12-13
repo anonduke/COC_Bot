@@ -12,3 +12,6 @@ logs/
 *.log
 
 
+
+# auto-labeler output (screenshots, exported datasets)
+dataset/
