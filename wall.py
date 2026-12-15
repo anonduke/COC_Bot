@@ -41,7 +41,7 @@ CONFIRM_BTN    = (755, 590, 171, 59)  # "Confirm" button on the single-button
 # GOLD_BTN/ELIXIR_BTN constants are needed here.
 CLOSE_BTN      = (1125, 299,  40, 17) # dismiss/back button — escapes stuck screens
 # Wall cost
-WALL_PRICE = 8_000_000
+WALL_PRICE = 10_000_000   # level 19 -> 20 (TH19); below this Confirm only opens the gem offer
 
 # Reference images for "resource is full" detection
 GOLD_FULL_REF   = "Gold_Full.PNG"
@@ -682,6 +682,7 @@ def find_and_click_wall():
 
     for attempt in range(1, MAX_SCROLL_TRIES + 1):
         print(f"\n[STEP 3] Scanning list (attempt {attempt}/{MAX_SCROLL_TRIES})...")
+        _wait_list_still(list_abs)
         found, cx, cy = scan_list_for_wall(list_abs, attempt)
 
         if found:
@@ -797,6 +798,32 @@ def _main_upgrade_dialog_open():
     showing (title bar still visible)."""
     text = _ocr_region_text(MAIN_DIALOG_TITLE_AREA)
     return "upgrade" in text or "level" in text
+
+def _wall_dialog_open():
+    """True only if the open upgrade dialog is for a WALL. Live 2026-11-20 the
+    flow ended up on "Upgrade Hero Hunter to Level 30?" (13M gold): Confirm
+    must never be pressed on anything else."""
+    text = _ocr_region_text(MAIN_DIALOG_TITLE_AREA)
+    return "upgrade" in text and ("wall" in text or "vall" in text)
+
+def _back_out_of_dialog():
+    """Close an upgrade dialog left open, with its red X only."""
+    for _ in range(3):
+        if not _main_upgrade_dialog_open() or not _click_close_btn():
+            return
+
+def _wait_list_still(region, timeout=3.0):
+    """Wait for the list's scroll momentum to end: a row position read while
+    it still moves is a tap on a different row."""
+    end = time.time() + timeout
+    prev = np.array(pyautogui.screenshot(region=region)).astype(np.int16)
+    while time.time() < end:
+        time.sleep(0.25)
+        cur = np.array(pyautogui.screenshot(region=region)).astype(np.int16)
+        if (np.abs(cur - prev).sum(axis=2) > 40).mean() < 0.002:
+            return True
+        prev = cur
+    return False
 
 def builder_panel_open():
     """True if the right-side 'Buildings & Heroes' panel is showing. Always
@@ -920,6 +947,9 @@ def click_upgrade_button(gold, elixir, max_attempts=4):
 
     dialog_closed = False
     for attempt in range(1, max_attempts + 1):
+        if not _wall_dialog_open():
+            print("[UPGRADE] The open dialog is not a Wall upgrade — not confirming.")
+            return "WRONG_DIALOG"
         print(f"[UPGRADE] Attempt {attempt}/{max_attempts}: clicking Confirm at ({confirm_cx}, {confirm_cy})")
         pyautogui.click(confirm_cx, confirm_cy)
         time.sleep(1.3)
@@ -1063,7 +1093,10 @@ def upgrade_wall():
         print("\n[STEP 4] Waiting for upgrade dialog...")
         time.sleep(2.0)  # dialog has an open animation; clicking too early misses Confirm
 
-        return click_upgrade_button(gold, elixir)
+        result = click_upgrade_button(gold, elixir)
+        if result in ("WRONG_DIALOG", "UPGRADE_CLICK_FAILED"):
+            _back_out_of_dialog()
+        return result
     finally:
         _escaped.set()
         watchdog.cancel()

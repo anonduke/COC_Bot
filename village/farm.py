@@ -35,6 +35,8 @@ class Abort(Exception):
     """Stop the whole run now (not counted as a failed attack)."""
 FULL_CHOICES = ("gold", "elixir", "both", "any")
 MAX_FAILS_IN_A_ROW = 6
+MAX_EMULATOR_RESTARTS = 2       # per run; a hang that keeps coming back ends the run
+PANEL_CLOSE_TAP = (1300, 450)   # adb coords: village area right of the attack panel
 DEFAULTS = {"mode": "full", "full": "both", "attacks": 10, "gold": None, "elixir": None,
             "dark_elixir": None, "max_attacks": 60, "max_minutes": 120, "ranked": False,
             "event_troops": False, "walls": False, "wall_every": 5}
@@ -166,6 +168,22 @@ def _state_from_screen():
     return {"gold": r.gold, "elixir": r.elixir, "dark_elixir": r.dark_elixir, "gems": r.gems,
             "gold_fill": bar_fill(img, "gold"), "elixir_fill": bar_fill(img, "elixir"),
             "dark_fill": bar_fill(img, "dark_elixir"), "at": int(time.time())}
+
+
+def emulator_hung(frozen):
+    """True when the picture stopped changing or can't be captured at all
+    (live 2026-11-20: LDPlayer froze mid-battle, adb screenshots timed out)."""
+    from . import adb
+    try:
+        return bool(frozen())
+    except adb.AdbError:
+        return True
+
+
+def ranked_closed(locate):
+    """True on the attack panel when normal Find a Match is there but the
+    ranked one isn't (season not open: the card shows "Sign Up!")."""
+    return bool(locate("misc/find_match.png") and not locate("misc/findmatch_ranked.png"))
 
 
 def run(run_id):
@@ -311,6 +329,39 @@ def run(run_id):
                     logging.warning(f"[FARM] could not save evidence: {e}")
                     return "?"
 
+            restarts = [0]
+
+            def back_home(check_ranked=False):
+                """A failed step can leave any screen open (attack panel,
+                scouting, a dialog); without this every retry fails at once."""
+                from . import adb, home
+                log = lambda m: logging.warning(f"[FARM] {m}")
+                if emulator_hung(lambda: emulator.picture_frozen(gap=8)):
+                    restarts[0] += 1
+                    if restarts[0] > MAX_EMULATOR_RESTARTS:
+                        raise Abort(f"LDPlayer froze again after {MAX_EMULATOR_RESTARTS} restarts")
+                    report(message="LDPlayer is frozen: restarting it")
+                    try:
+                        emulator.stop(log)
+                        emulator.restart_adb(log)
+                        emulator.start(log)
+                        emulator.ensure_ready(log)
+                    except (emulator.EmulatorError, adb.AdbError) as e:
+                        raise Abort(f"could not restart LDPlayer: {e}") from e
+                    R.activate_game_window()
+                    return
+                locate = lambda image: R.locate_image(image, retries=1)
+                closed = check_ranked and p["ranked"] and ranked_closed(locate)
+                if locate("misc/find_match.png"):
+                    adb.tap(*PANEL_CLOSE_TAP)        # outside the attack panel
+                    time.sleep(1.5)
+                if closed:
+                    raise Abort("Ranked Battle is not open right now (the game shows "
+                                "Sign Up); turn Ranked off or wait for the season")
+                rewards.clear_rewards(log=log)
+                if not R.recover_to_home(max_rounds=4) and not home.ensure_home(log=log):
+                    raise Abort("could not get the game back to the home screen")
+
             def attack():
                 wait_for_desktop()
                 rewards.clear_rewards(log=lambda m: logging.warning(f"[FARM] {m}"))
@@ -323,6 +374,7 @@ def run(run_id):
                 except Exception:
                     logging.error(traceback.format_exc())
                     evidence("exception")
+                    back_home()
                     raise
                 R._update_heartbeat()
                 if ok:
@@ -330,11 +382,13 @@ def run(run_id):
                 else:
                     fg = evidence("failed")
                     report(message=f"attack failed (foreground window: {fg!r}); see {run_dir}")
+                    back_home(check_ranked=True)
                 return ok
 
             def walls():
                 before = R.walls_this_session
                 R.run_wall_upgrades()
+                back_home()
                 return R.walls_this_session - before
 
             try:

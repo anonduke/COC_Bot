@@ -133,6 +133,8 @@ class Orchestrator:
             return
         code = self.proc.returncode
         self.log(f"session ({self.current[0]}) ended with code {code}")
+        if code != 0:
+            self._cleanup_stale()        # a crashed session can't mark itself ended
         last = self.store.kv_get(self.store.akey("last_session")) or {}
         progress = last.get("upgrades", 0) > 0 or " free" not in self.current[0]
         streak = 0 if progress and code == 0 else self.store.kv_get(self.store.akey("no_progress"), 0) + 1
@@ -190,7 +192,10 @@ class Orchestrator:
         state["paused"] = bool(cfg["automation_paused"])
         active = in_active_hours(now, cfg["active_start"], cfg["active_end"])
         if self.proc is None and not state["paused"] and due <= now and active:
-            if self.game_busy():
+            job = self.store.kv_get("account_job") or {}
+            if job.get("state") == "running" and pid_alive(job.get("pid")):
+                reason += " (waiting: LDPlayer restart or account switch)"
+            elif self.game_busy():
                 reason += " (waiting: the game is busy, e.g. a farming run)"
             else:
                 self.start_session(reason.split(" (")[0])
@@ -222,7 +227,7 @@ class Orchestrator:
             if s["status"] == "running" and not pid_alive(s["pid"]):
                 self.store.end_session(s["id"], "interrupted",
                                        (s["summary"] + "\n" if s["summary"] else "")
-                                       + "interrupted (the orchestrator restarted)")
+                                       + "interrupted (its process ended)")
 
 
 def pid_alive(pid):

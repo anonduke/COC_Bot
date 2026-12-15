@@ -74,6 +74,10 @@ def clear_rewards(serial=adb.SERIAL, log=print, appear_within=0.0, max_steps=40)
         try:
             img = adb.screencap(serial)
         except adb.AdbError:
+            # A failed capture already took a minute (hung emulator): don't
+            # repeat it max_steps times.
+            if time.time() >= deadline:
+                break
             time.sleep(1)
             continue
         kind = classify(img)
@@ -93,6 +97,8 @@ def clear_rewards(serial=adb.SERIAL, log=print, appear_within=0.0, max_steps=40)
             log("reward chest: tap")
             adb.tap(*CHEST_TAP, serial=serial)
         handled.append(kind)
-        deadline = time.time() + 4      # another screen usually follows within a few s
+        # Live 2026-11-20: Continue came >4 s after the last chest tap, and the
+        # next attack then clicked into the reward screen.
+        deadline = time.time() + (8 if kind == "chest" else 4)
         time.sleep(1.3)
     return handled

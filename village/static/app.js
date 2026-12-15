@@ -62,6 +62,7 @@ async function api(path, body) {
   const res = await fetch(path, opts);
   let data = {};
   try { data = await res.json(); } catch { /* empty */ }
+  if (res.status === 401) location.replace("/login");
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }

@@ -332,6 +332,10 @@ def cmd_orchestrator(args):
     return 0
 
 
+CLOUDFLARED = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "data", "tools", "cloudflared.exe")
+
+
 def cmd_serve(args):
     """Supervisor: run the dashboard and the orchestrator as child processes
     and restart either one if it exits (crash, killed). This is what the
@@ -342,6 +346,8 @@ def cmd_serve(args):
     os.makedirs(logdir, exist_ok=True)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     specs = {"web": ["web", "--port", str(args.port)], "orchestrator": ["orchestrator"]}
+    if os.path.isfile(CLOUDFLARED):       # internet access, only once it is installed
+        specs["tunnel"] = ["tunnel", "--port", str(args.port)]
     procs, restarts = {}, {k: [] for k in specs}
 
     def launch(name):
@@ -414,6 +420,31 @@ def cmd_emulator(args):
         return accounts.run_restart(Store(), lambda m: print(m, flush=True))
 
 
+def cmd_tunnel(args):
+    """Public https address for the dashboard (printed in data/logs/tunnel.log)."""
+    import subprocess
+    from . import auth
+    if not auth.load():
+        print("no dashboard password set: run `python -m village password` first", flush=True)
+        time.sleep(60)            # never expose the dashboard without a login
+        return 1
+    # Explicit: a pythonw child's output would otherwise be lost, and with it the URL.
+    logdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "logs")
+    with open(os.path.join(logdir, "tunnel.log"), "a", encoding="utf-8") as out:
+        return subprocess.call([CLOUDFLARED, "tunnel", "--no-autoupdate", "--url",
+                                f"http://127.0.0.1:{args.port}"],
+                               stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def cmd_password(args):
+    import getpass
+    from . import auth
+    auth.set_password(getpass.getpass("New dashboard password: "))
+    print("password saved; every browser has to log in again")
+    return 0
+
+
 def cmd_web(args):
     from .web import serve
     httpd = serve(args.host, args.port)
@@ -431,6 +462,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="python -m village")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("static").set_defaults(func=cmd_static)
+    sub.add_parser("password").set_defaults(func=cmd_password)
+    tn = sub.add_parser("tunnel")
+    tn.add_argument("--port", type=int, default=8765)
+    tn.set_defaults(func=cmd_tunnel)
     c = sub.add_parser("capture")
     c.add_argument("--repeat", type=int, default=1)
     c.add_argument("--pause", type=float, default=5, help="seconds between captures")

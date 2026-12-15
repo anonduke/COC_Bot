@@ -6,7 +6,9 @@ village/static/. Listens on the LAN so the dashboard works from a phone.
 Every state-changing request is a POST with the header `X-Village: 1`. A
 browser only sends a custom header to another origin after a CORS preflight,
 which this server never approves, so other websites can't trigger actions.
-There is no login: it is meant for a home network.
+Everything needs a login (village/auth.py) except requests made on this PC
+itself: the tunnel also connects from 127.0.0.1, so those count as local only
+without its forwarding headers and with a localhost Host header.
 """
 import json
 import os
@@ -14,10 +16,11 @@ import subprocess
 import sys
 import threading
 import time
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import adb, gamedata
+from . import adb, auth, gamedata
 from .builders import BUILDERS_HUT, LABORATORY, PET_HOUSE, WORKERS, forecast
 from .catalog import HERO_HALL, TOWN_HALL, WORKER_NAMES, cap, catalog, preview, step
 from .settings import SETTINGS, validate
@@ -391,25 +394,34 @@ def restart_emulator(store, body):
         what = ("a session" if running else "a farming run" if farm
                 else "a capture, test or other job")
         raise ApiError(409, f"{what} is using the game right now")
-    if busy:
-        for x in running:
-            _kill(x["pid"])
-            store.end_session(x["id"], "interrupted",
-                              (x["summary"] + "\n" if x["summary"] else "")
-                              + "stopped: LDPlayer restarted from the dashboard")
-        if farm:
-            if farm.get("pid") and pid_alive(farm["pid"]):
-                _kill(farm["pid"])
-            store.update_farm_run(farm["id"], status="stopped", ended_at=int(time.time()),
-                                  message="stopped: LDPlayer restarted from the dashboard")
-        if web_job:
-            _kill(_capture_proc.pid)
-            _capture_proc.wait(timeout=30)
-        time.sleep(2)         # the OS releases the game lock when the holder exits
-    result = _start_game_job(["emulator", "restart"], "LDPlayer restart")
-    store.kv_set("account_job", {"kind": "restart", "target": store.active_tag(), "state": "running",
-                                 "step": "Starting", "steps": [], "started_at": int(time.time()),
-                                 "ended_at": None, "message": "", "pid": _capture_proc.pid})
+    job = {"kind": "restart", "target": store.active_tag(), "state": "running",
+           "step": "Starting", "steps": [], "started_at": int(time.time()),
+           "ended_at": None, "message": "", "pid": os.getpid()}
+    # Set first: live 2026-11-20 the orchestrator started a session in the
+    # gap after the farming run was killed, and the restart was refused.
+    store.kv_set("account_job", job)
+    try:
+        if busy:
+            for x in running:
+                _kill(x["pid"])
+                store.end_session(x["id"], "interrupted",
+                                  (x["summary"] + "\n" if x["summary"] else "")
+                                  + "stopped: LDPlayer restarted from the dashboard")
+            if farm:
+                if farm.get("pid") and pid_alive(farm["pid"]):
+                    _kill(farm["pid"])
+                store.update_farm_run(farm["id"], status="stopped", ended_at=int(time.time()),
+                                      message="stopped: LDPlayer restarted from the dashboard")
+            if web_job:
+                _kill(_capture_proc.pid)
+                _capture_proc.wait(timeout=30)
+            time.sleep(2)     # the OS releases the game lock when the holder exits
+        result = _start_game_job(["emulator", "restart"], "LDPlayer restart")
+    except Exception as e:
+        store.kv_set("account_job", {**job, "state": "failed", "ended_at": int(time.time()),
+                                     "message": str(e)})
+        raise
+    store.kv_set("account_job", {**job, "pid": _capture_proc.pid})
     store.notify("info", "emulator", "LDPlayer restart started from the dashboard"
                  + (" (stopped what was using the game)" if busy else ""), tag=None)
     return result
@@ -591,17 +603,24 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "VillageDashboard/1"
     watch = None     # set by serve()
     db_path = None   # None = the default database
+    auth_path = auth.PATH
+    limiter = auth.Limiter()
 
     def log_message(self, fmt, *args):  # quiet: no per-request console spam
         pass
 
-    def _send(self, status, body, ctype="application/json; charset=utf-8", cache="no-store"):
+    def _send(self, status, body, ctype="application/json; charset=utf-8", cache="no-store",
+              cookie=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(data)
 
@@ -624,9 +643,67 @@ class Handler(BaseHTTPRequestHandler):
         with open(path, "rb") as f:
             self._send(200, f.read(), "image/png")
 
+    def _forwarded(self):
+        return any(self.headers.get(h) for h in ("Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For"))
+
+    def _is_local(self):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
+        return (self.client_address[0] in ("127.0.0.1", "::1") and not self._forwarded()
+                and host in ("127.0.0.1", "localhost"))
+
+    def _client_ip(self):
+        # Only the tunnel (on this PC) can vouch for the visitor's address.
+        if self.client_address[0] in ("127.0.0.1", "::1"):
+            return self.headers.get("Cf-Connecting-Ip") or self.client_address[0]
+        return self.client_address[0]
+
+    def _logged_in(self):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie") or "")
+        except CookieError:
+            return False
+        morsel = cookies.get(auth.COOKIE)
+        return bool(morsel) and auth.valid_token(auth.load(self.auth_path), morsel.value)
+
+    def _login(self):
+        if self.headers.get("X-Village") != "1":
+            return self._send(403, {"error": "missing X-Village header"})
+        ip = self._client_ip()
+        if not self.limiter.allowed(ip):
+            return self._send(429, {"error": "Too many wrong passwords: try again in 15 minutes"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length)) if 0 < length <= 4096 else {}
+        except ValueError:
+            body = {}
+        cfg = auth.load(self.auth_path)
+        password = body.get("password") if isinstance(body, dict) else None
+        if not auth.check_password(cfg, password):
+            self.limiter.failed(ip)
+            return self._send(401, {"error": "Wrong password"})
+        self.limiter.passed(ip)
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        cookie = (f"{auth.COOKIE}={auth.make_token(cfg)}; Path=/; Max-Age={auth.SESSION_SECONDS}; "
+                  f"HttpOnly; SameSite=Lax{secure}")
+        self._send(200, {"ok": True}, cookie=cookie)
+
     def _dispatch(self, method):
         url = urlparse(self.path)
         route = url.path.rstrip("/") or "/"
+        if method == "POST" and route == "/api/login":
+            return self._login()
+        if method == "GET" and route == "/login":
+            return self._static("login.html")
+        if not self._is_local() and not self._logged_in():
+            if route.startswith("/api/"):
+                return self._send(401, {"error": "log in first"})
+            self.send_response(302)
+            self.send_header("Location", "/login")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return None
         if method == "GET" and route.startswith("/shots/dryrun/"):
             return self._shot(route[len("/shots/dryrun/"):])
         if method == "GET" and not route.startswith("/api/"):

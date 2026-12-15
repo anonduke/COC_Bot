@@ -118,5 +118,24 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(reports[-1]["walls"], 6)
 
 
+class RankedClosedTest(unittest.TestCase):
+    def test_only_when_normal_match_shows_without_the_ranked_one(self):
+        seen = lambda *names: (lambda image: image in names)
+        self.assertTrue(farm.ranked_closed(seen("misc/find_match.png")))
+        self.assertFalse(farm.ranked_closed(seen("misc/find_match.png", "misc/findmatch_ranked.png")))
+        self.assertFalse(farm.ranked_closed(seen()))          # not on the attack panel
+
+
+class EmulatorHungTest(unittest.TestCase):
+    def test_frozen_picture_or_failed_capture_is_a_hang(self):
+        from village import adb
+
+        def fails():
+            raise adb.AdbError("timed out")
+        self.assertTrue(farm.emulator_hung(lambda: True))
+        self.assertTrue(farm.emulator_hung(fails))
+        self.assertFalse(farm.emulator_hung(lambda: False))
+
+
 if __name__ == "__main__":
     unittest.main()

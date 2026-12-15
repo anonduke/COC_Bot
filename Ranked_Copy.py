@@ -41,7 +41,7 @@ timestamps: Dict[str, datetime] = {
 # Configuration dictionary
 CONFIG = {
     'goblin_attack': 0,
-    'min_gold_to_attack': 0,
+    'min_gold_to_attack': 600000, 
     'max_attack_attempts': 20,
     'battle_wait_timeout': 30,
     'gold_region': (60, 116, 125, 34),  # Relative to WINDOW_X, WINDOW_Y — was (60,125,125,25), which cut the digit tops ('883 485' -> '634')

@@ -467,6 +467,10 @@ def _confirm(result, name, want, serial, log, shot_dir):
 
 # --- find, then dry run or confirm ------------------------------------------------
 
+WALL_HAMMER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "misc", "wall_upgrade_hammer.png")
+
+
 def dry_run(name, from_level, serial=adb.SERIAL, log=print, shot_dir=SHOT_DIR, worker="builder"):
     """Find the upgrade `name` from_level -> from_level + 1 in the Build
     panel (on `worker`'s tab: builder / lab / pet_house), open its dialog,
@@ -484,6 +488,49 @@ def upgrade(name, from_level, serial=adb.SERIAL, log=print, shot_dir=SHOT_DIR, w
     with capture_lock(wait=30):
         return _run(name, from_level, serial, log, shot_dir, confirm=True, worker=worker,
                     real_free=real_free)
+
+
+def find_wall_buttons(img):
+    """{"gold": (x, y), "elixir": (x, y)} of the hammer Upgrade buttons under a
+    selected wall, in adb coordinates. The template and the price-icon offsets
+    were measured on the 1196 px wide game picture."""
+    tpl = cv2.imread(WALL_HAMMER, cv2.IMREAD_COLOR)
+    if tpl is None:
+        raise FileNotFoundError(WALL_HAMMER)
+    small = cv2.resize(img, (1196, 673), interpolation=cv2.INTER_AREA)
+    res = cv2.matchTemplate(small, tpl, cv2.TM_CCOEFF_NORMED)
+    th, tw = tpl.shape[:2]
+    centers = []
+    ys, xs = np.where(res >= 0.7)
+    for x, y in sorted(zip(xs, ys), key=lambda p: -res[p[1], p[0]]):
+        cx, cy = int(x) + tw // 2, int(y) + th // 2
+        if all(abs(cx - ex) > 20 or abs(cy - ey) > 20 for ex, ey in centers):
+            centers.append((cx, cy))
+    scale = img.shape[1] / 1196
+    buttons = {}
+    for cx, cy in centers[:3]:
+        icon = small[max(0, cy - 46):max(0, cy - 28), cx + 36:cx + 58]
+        if icon.size == 0:
+            continue
+        h, s, v = cv2.split(cv2.cvtColor(icon, cv2.COLOR_BGR2HSV))
+        gold = int(((h >= 15) & (h <= 35) & (s > 120) & (v > 150)).sum())
+        elixir = int(((h >= 135) & (h <= 170) & (s > 80) & (v > 100)).sum())
+        kind = "gold" if gold > elixir else "elixir"
+        if max(gold, elixir) >= 30 and kind not in buttons:
+            buttons[kind] = (int(cx * scale), int(cy * scale))
+    return buttons
+
+
+def open_wall_dialog(serial, log):
+    """The Wall row only selects a wall; its gold Upgrade button opens the
+    dialog (the caller still checks title and level before any Confirm)."""
+    time.sleep(1.5)                      # the camera moves to the selected wall
+    pos = find_wall_buttons(adb.screencap(serial)).get("gold")
+    if not pos:
+        log("  no gold Upgrade button under the selected wall")
+        return None, None
+    adb.tap(*pos, serial=serial)
+    return _wait(dialog_open, 5, serial)
 
 
 def builder_free(img, real_free=None):
@@ -555,6 +602,8 @@ def _run(name, from_level, serial, log, shot_dir, confirm, worker="builder", rea
                 # Open this row's dialog: tap inside the title text.
                 adb.tap(ROW_TAP_X, (top + bottom) // 2, serial)
                 opened, dimg = _wait(dialog_open, 4, serial)
+                if not opened and worker == "builder" and same_name(name, "Wall"):
+                    opened, dimg = open_wall_dialog(serial, log)
                 if not opened:
                     result.reason = f"tapping row {text!r} did not open a dialog"
                     return result
