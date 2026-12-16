@@ -188,15 +188,34 @@ def read_row_title(img, top):
     return U._tesseract().image_to_string(U._white_text(crop), config="--psm 8").strip()
 
 
+COUNT_X = (69, 139)          # the "N" of "Wall x N", from ROW_NAME_X[0]
+
+
+def read_row_count(img, top):
+    """N of a "Wall x N" title with the storage digit reader: Tesseract
+    reads this font's "11" as "1" (live: 'Wall x 11' -> 1)."""
+    x0 = U.ROW_NAME_X[0]
+    crop = cv2.cvtColor(img[top + 4:top + 34, x0 + COUNT_X[0]:x0 + COUNT_X[1]], cv2.COLOR_BGR2RGB)
+    w = _wall()
+    try:
+        digits = w._classify_digit_mask(w._storage_mask(crop))
+    except cv2.error:
+        return None
+    return int(digits) if digits and len(digits) <= 3 and int(digits) > 0 else None
+
+
 def wall_rows(img, cost_levels):
     """WallRow for every Wall row visible on a settled panel frame."""
     out = []
     for top, bottom in U.detect_rows(img):
         if U.row_in_progress(img, top, bottom):
             continue
-        count = parse_wall_row(read_row_title(img, top))
+        title = read_row_title(img, top)
+        count = parse_wall_row(title)
         if count is None:
             continue
+        if re.search(r"[xX]", title):
+            count = read_row_count(img, top) or count
         # Keep a Wall row whose price didn't read (cost 0): dropping it made
         # the scan think every wall was maxed and ended the run.
         cost = read_row_cost(img, top, bottom) or 0
@@ -301,10 +320,30 @@ def parse_walls_text(text):
 
 
 def read_walls_dialog(img):
+    """(amount, resource) asked by the Upgrade Walls dialog, or None.
+    The plain read mixes digits with letters ('GO00000' for 6000000), so
+    the word after "for" is read again with digits only."""
     x0, y0, x1, y1 = WALLS_TEXT_BOX
     gray = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
     _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return parse_walls_text(U._tesseract().image_to_string(bw, config="--psm 6"))
+    T = U._tesseract()
+    d = T.image_to_data(bw, config="--psm 6", output_type="dict")
+    words = [i for i, t in enumerate(d["text"]) if t.strip()]
+    for j in range(len(words) - 2):
+        if d["text"][words[j]].strip().lower() != "for":
+            continue
+        res = re.match(r"\W*(gold|elixir)", d["text"][words[j + 2]], re.I)
+        if not res:
+            continue
+        k = words[j + 1]
+        l, t, w, h = d["left"][k], d["top"][k], d["width"][k], d["height"][k]
+        crop = bw[max(0, t - 6):t + h + 6, max(0, l - 6):l + w + 6]
+        crop = cv2.copyMakeBorder(crop, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+        digits = T.image_to_string(
+            crop, config="--psm 7 -c tessedit_char_whitelist=0123456789").strip()
+        if digits.isdigit():
+            return int(digits), res.group(1).lower()
+    return parse_walls_text(" ".join(d["text"][i] for i in words))
 
 
 def confirm_problems(img, batch):

@@ -114,7 +114,7 @@ class ScreenTest(unittest.TestCase):
     def test_red_wall_rows_are_kept(self):
         rows = W.wall_rows(img("panel_walls_red.png"), W.cost_to_level_map(None))
         self.assertEqual([(r.count, r.cost, r.to_level) for r in rows],
-                         [(146, 10_000_000, 20), (14, 8_000_000, 19), (1, 6_000_000, 18)])
+                         [(146, 10_000_000, 20), (14, 8_000_000, 19), (11, 6_000_000, 18)])
         self.assertIsNone(W.plan(rows, {"gold": 900_000, "elixir": 200_000}))
 
     def test_unpriced_row_never_counts_as_done_or_planned(self):
@@ -136,6 +136,20 @@ class ScreenTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertTrue(W.confirm_problems(im, bad))
         self.assertTrue(W.confirm_problems(img("walls_multi.png"), ok))
+
+    @unittest.skipUnless(HAS_TESSERACT, "needs Tesseract")
+    def test_dialog_amount_read_as_digits(self):
+        # Live (run 152): the plain read gave "GO00000", so every batch was
+        # cancelled and no wall got upgraded.
+        im = img("walls_dialog_6m.png")
+        self.assertEqual(W.read_walls_dialog(im), (6_000_000, "gold"))
+        self.assertEqual(W.confirm_problems(im, W.Batch(WallRow(0, 60, 11, 6_000_000, 18), "gold", 1)), [])
+
+    def test_row_count_eleven(self):
+        # Tesseract reads this font's "Wall x 11" as "Wall x 1".
+        self.assertEqual(W.read_row_count(img("panel_walls_red.png"), 729), 11)
+        self.assertEqual(W.read_row_count(img("panel_walls_red.png"), 587), 146)
+        self.assertEqual(W.read_row_count(img("panel_walls.png"), 627), 4)
 
 
 if __name__ == "__main__":
