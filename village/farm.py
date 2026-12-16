@@ -517,7 +517,13 @@ def run(run_id):
             def batch_walls():
                 """Walls mode: spend the full storages on walls, many per Confirm."""
                 from . import walls as W
-                log = lambda m: logging.warning(f"[FARM] {m}")
+
+                def log(m):
+                    # Each line also refreshes the heartbeat: a batch of several
+                    # rounds runs past the dashboard's 20-minute "dead run" limit.
+                    logging.warning(f"[FARM] {m}")
+                    report(**({"message": m} if m.startswith("walls: upgraded") else {}))
+
                 report(message="storage full: upgrading walls")
                 try:
                     r = W.upgrade_walls(log=log, use=WALL_USE[p["wall_use"]],
