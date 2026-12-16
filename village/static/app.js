@@ -926,6 +926,9 @@ $("#auto-run").addEventListener("click", async () => {
 });
 
 // ---------- attack / farming ----------
+$("#f-loot").addEventListener("change", e => {
+  $("#f-min-loot").placeholder = { gold: 600000, elixir: 600000, dark_elixir: 5000, gold_elixir: 1200000 }[e.target.value];
+});
 $("#farm-modes").addEventListener("change", e => {
   if (!e.target.matches("input[type=radio]")) return;
   $$("#farm-modes .mode").forEach(m => m.classList.toggle("active", m.contains(e.target)));
@@ -933,16 +936,23 @@ $("#farm-modes").addEventListener("change", e => {
 function farmGoalText(p) {
   if (!p) return "";
   if (p.mode === "attacks") return `${p.attacks} attacks`;
-  if (p.mode === "full") return { both: "gold and elixir full", gold: "gold full", elixir: "elixir full", any: "gold or elixir full" }[p.full];
+  if (p.mode === "walls") return `walls to ${p.wall_target ? "level " + p.wall_target : "max"} (${{ both: "gold + elixir", gold: "gold", elixir: "elixir" }[p.wall_use || "both"]})`;
+  if (p.mode === "full") return { both: "gold and elixir full", gold: "gold full", elixir: "elixir full", any: "gold or elixir full",
+    dark_elixir: "dark elixir full", all: "all storages full" }[p.full];
   return "reach " + [["gold", "gold"], ["elixir", "elixir"], ["dark_elixir", "dark elixir"]]
     .filter(([k]) => p[k]).map(([k, label]) => `${compact(p[k])} ${label}`).join(", ");
+}
+function lootText(p) {
+  const label = { gold: "gold", elixir: "elixir", dark_elixir: "dark elixir", gold_elixir: "gold + elixir" }[p.loot || "gold"];
+  return `bases with ${compact(p.min_loot ?? 600000)}+ ${label}`;
 }
 function farmProgress(r) {
   const p = r.params, s = r.state || {};
   if (p.mode === "attacks") return Math.min(1, r.attacks / p.attacks);
-  if (p.mode === "full") {
-    const g = s.gold_fill ?? 0, e = s.elixir_fill ?? 0;
-    return p.full === "gold" ? g : p.full === "elixir" ? e : p.full === "any" ? Math.max(g, e) : Math.min(g, e);
+  if (p.mode === "full" || p.mode === "walls") {
+    const g = s.gold_fill ?? 0, e = s.elixir_fill ?? 0, d = s.dark_fill ?? 0;
+    if (p.mode === "walls") return p.wall_use === "gold" ? g : p.wall_use === "elixir" ? e : Math.max(g, e);
+    return { gold: g, elixir: e, dark_elixir: d, any: Math.max(g, e), all: Math.min(g, e, d) }[p.full] ?? Math.min(g, e);
   }
   const parts = [["gold", "gold"], ["elixir", "elixir"], ["dark_elixir", "dark_elixir"]]
     .filter(([k]) => p[k]).map(([k]) => Math.min(1, (s[k] ?? 0) / p[k]));
@@ -990,7 +1000,7 @@ function renderFarm() {
       ${fillRow("Gold", "gold", s.gold_fill, s.gold, gained(r, "gold"))}
       ${fillRow("Elixir", "elixir", s.elixir_fill, s.elixir, gained(r, "elixir"))}
       ${fillRow("Dark elixir", "dark", s.dark_fill, s.dark_elixir, gained(r, "dark_elixir"))}
-      <div class="muted" style="margin-top:8px;font-size:12.5px">${esc(r.message)} · limits ${r.params.max_attacks} attacks / ${r.params.max_minutes} min</div>`;
+      <div class="muted" style="margin-top:8px;font-size:12.5px">${esc(r.message)} · ${esc(lootText(r.params))} · limits ${r.params.max_attacks || "no limit on"} attacks / ${r.params.max_minutes ? r.params.max_minutes + " min" : "no time limit"}</div>`;
   }
   $("#farm-history").innerHTML = f.runs.length ? `<table class="data"><thead><tr><th>Started</th><th>Goal</th><th>Result</th>
       <th class="num">Attacks</th><th class="num">Gold</th><th class="num">Elixir</th><th class="num">Dark</th><th class="num">Time</th></tr></thead><tbody>${
@@ -1015,6 +1025,8 @@ $("#farm-start").addEventListener("click", async () => {
     gold: num("#f-gold"), elixir: num("#f-elixir"), dark_elixir: num("#f-dark"),
     ranked: $("#f-ranked").checked, event_troops: $("#f-event").checked,
     walls: $("#f-walls").checked, wall_every: num("#f-wall-every"),
+    loot: $("#f-loot").value, min_loot: num("#f-min-loot"),
+    wall_target: num("#f-wall-target"), wall_use: $("#f-wall-use").value,
     max_attacks: num("#f-max-attacks"), max_minutes: num("#f-max-minutes"),
   };
   try {

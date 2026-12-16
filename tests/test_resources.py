@@ -68,6 +68,18 @@ class BuilderCounterTest(unittest.TestCase):
         self.assertFalse(is_home(home_screen(PARTS[1:])))   # counter only
 
 
+class DarkElixirBarTest(unittest.TestCase):
+    def test_full_dark_storage_reads_full(self):
+        import os
+        import cv2
+        from village.resources import FULL_AT, bar_fill, read_resources
+        im = cv2.imread(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "fixtures", "home_dark_full.png"))
+        self.assertEqual(read_resources(im).dark_elixir, 500_000)    # storage cap
+        self.assertGreaterEqual(bar_fill(im, "dark_elixir"), FULL_AT)
+        self.assertLess(bar_fill(im, "gold"), 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()
 
